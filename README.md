@@ -1,0 +1,79 @@
+# AegisAI
+
+AegisAI is a gateway that sits between applications and LLM providers. Clients talk to one HTTP API;
+the gateway decides which model serves the request, what happens when a provider fails, whether a
+cached answer is good enough, and what is allowed in and out.
+
+The project is in early development. The service foundation (typed configuration, health endpoint,
+tests, CI) is in place, and the components below are being built on top of it.
+
+## Architecture
+
+```
+client ──> FastAPI ──> guardrails ──> semantic cache ──> router ──> provider adapters
+                            │               │              │               │
+                            └───────────────┴── observability ─────────────┘
+```
+
+| Component | Responsibility | Status |
+| --- | --- | --- |
+| Service core | Typed settings, health endpoint, application setup | Available |
+| Multi-provider gateway | One request/response schema over several providers, with timeouts, retries, and ordered fallback | Planned |
+| Cost-aware routing | Send each request to the cheapest model that meets its quality and latency needs | Planned |
+| Semantic caching | Reuse responses for equivalent prompts using embedding similarity | Planned |
+| Guardrails | Redact PII and reject prompt-injection attempts before a request leaves the gateway | Planned |
+| Observability | Structured logs, latency and token metrics, and per-request cost | Planned |
+| Eval harness | Score routing, cache, and guardrail changes against fixed datasets to catch regressions | Planned |
+
+## Local setup
+
+Requires Python 3.11 or newer.
+
+```bash
+git clone https://github.com/ibraheem-ali23/aegis-ai-gateway.git
+cd aegis-ai-gateway
+python -m venv .venv
+```
+
+Activate the environment:
+
+```bash
+source .venv/bin/activate      # Linux / macOS
+.venv\Scripts\activate         # Windows
+```
+
+Install the package with its development dependencies:
+
+```bash
+pip install -e ".[dev]"
+```
+
+### Configuration
+
+Settings are read from environment variables or a local `.env` file. Copy `.env.example` to `.env`
+to override the defaults.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `APP_NAME` | `aegis-ai-gateway` | Service name reported by the API |
+| `APP_ENV` | `development` | Deployment environment |
+| `LOG_LEVEL` | `INFO` | Log verbosity |
+| `DEFAULT_MODEL` | `gpt-4o-mini` | Model used when a request does not specify one |
+
+## Running the server
+
+```bash
+uvicorn aegis_ai.main:app --reload
+```
+
+The health check is at <http://127.0.0.1:8000/health> and the interactive API docs are at
+<http://127.0.0.1:8000/docs>.
+
+## Tests
+
+```bash
+ruff check .
+pytest -v
+```
+
+The suite runs offline and needs no provider API keys.
