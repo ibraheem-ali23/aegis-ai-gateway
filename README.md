@@ -4,8 +4,9 @@ AegisAI is a gateway that sits between applications and LLM providers. Clients t
 the gateway decides which model serves the request, what happens when a provider fails, whether a
 cached answer is good enough, and what is allowed in and out.
 
-The project is in early development. The service foundation (typed configuration, health endpoint,
-tests, CI) is in place, and the components below are being built on top of it.
+The project is in early development. The gateway serves OpenAI-compatible chat completions through a
+common provider interface, currently backed by an offline mock provider. The components marked as
+planned below are being built on top of it.
 
 ## Architecture
 
@@ -18,6 +19,7 @@ client ──> FastAPI ──> guardrails ──> semantic cache ──> router 
 | Component | Responsibility | Status |
 | --- | --- | --- |
 | Service core | Typed settings, health endpoint, application setup | Available |
+| Chat completions API | OpenAI-compatible endpoint, provider interface and registry, offline mock provider | Available |
 | Multi-provider gateway | One request/response schema over several providers, with timeouts, retries, and ordered fallback | Planned |
 | Cost-aware routing | Send each request to the cheapest model that meets its quality and latency needs | Planned |
 | Semantic caching | Reuse responses for equivalent prompts using embedding similarity | Planned |
@@ -58,6 +60,7 @@ to override the defaults.
 | `APP_NAME` | `aegis-ai-gateway` | Service name reported by the API |
 | `APP_ENV` | `development` | Deployment environment |
 | `LOG_LEVEL` | `INFO` | Log verbosity |
+| `DEFAULT_PROVIDER` | `mock` | Provider that serves chat completions |
 | `DEFAULT_MODEL` | `gpt-4o-mini` | Model used when a request does not specify one |
 
 ## Running the server
@@ -68,6 +71,42 @@ uvicorn aegis_ai.main:app --reload
 
 The health check is at <http://127.0.0.1:8000/health> and the interactive API docs are at
 <http://127.0.0.1:8000/docs>.
+
+## API
+
+| Endpoint | Description |
+| --- | --- |
+| `POST /v1/chat/completions` | OpenAI-compatible chat completion |
+| `GET /v1/providers` | Registered providers and the default one |
+| `GET /health` | Service status and version |
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+```json
+{
+  "id": "chatcmpl-5f0c6f1e0b7d4c0f9a51c7d0e4b2a913",
+  "object": "chat.completion",
+  "created": 1766620800,
+  "model": "gpt-4o-mini",
+  "provider": "mock",
+  "choices": [
+    {
+      "index": 0,
+      "message": {"role": "assistant", "content": "Mock response to: Hello"},
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {"prompt_tokens": 1, "completion_tokens": 5, "total_tokens": 6}
+}
+```
+
+The `X-Aegis-Provider` response header names the provider that served the request. Provider failures
+return 404 (provider not registered), 502 (provider error), or 504 (provider timeout). Requests with
+`"stream": true` return 501 until streaming is implemented.
 
 ## Tests
 

@@ -1,0 +1,81 @@
+from functools import lru_cache
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from pydantic import BaseModel
+
+from aegis_ai.core.config import Settings, get_settings
+from aegis_ai.providers import (
+    MockLLMProvider,
+    ProviderError,
+    ProviderNotFoundError,
+    ProviderRegistry,
+    ProviderTimeoutError,
+)
+from aegis_ai.schemas import ChatCompletionRequest, ChatCompletionResponse
+
+PROVIDER_HEADER = "X-Aegis-Provider"
+
+router = APIRouter(prefix="/v1")
+
+
+class ProvidersResponse(BaseModel):
+    default_provider: str
+    providers: list[str]
+
+
+@lru_cache
+def get_provider_registry() -> ProviderRegistry:
+    """Return the process-wide provider registry."""
+    registry = ProviderRegistry()
+    registry.register(MockLLMProvider())
+    return registry
+
+
+SettingsDep = Annotated[Settings, Depends(get_settings)]
+RegistryDep = Annotated[ProviderRegistry, Depends(get_provider_registry)]
+
+
+def _to_http_exception(error: ProviderError) -> HTTPException:
+    if isinstance(error, ProviderNotFoundError):
+        status_code = status.HTTP_404_NOT_FOUND
+    elif isinstance(error, ProviderTimeoutError):
+        status_code = status.HTTP_504_GATEWAY_TIMEOUT
+    else:
+        status_code = status.HTTP_502_BAD_GATEWAY
+    # Without a message, the detail falls back to the standard phrase for the status code.
+    return HTTPException(status_code=status_code, detail=str(error) or None)
+
+
+@router.post("/chat/completions")
+async def create_chat_completion(
+    request: ChatCompletionRequest,
+    response: Response,
+    settings: SettingsDep,
+    registry: RegistryDep,
+) -> ChatCompletionResponse:
+    """Serve an OpenAI-compatible chat completion from the default provider."""
+    if request.stream:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="Streaming is not yet implemented",
+        )
+
+    resolved = request.model_copy(update={"model": request.model or settings.default_model})
+    try:
+        provider = registry.get_default(settings.default_provider)
+        completion = await provider.complete(resolved)
+    except ProviderError as error:
+        raise _to_http_exception(error) from error
+
+    response.headers[PROVIDER_HEADER] = provider.name
+    return completion
+
+
+@router.get("/providers")
+def list_providers(settings: SettingsDep, registry: RegistryDep) -> ProvidersResponse:
+    """List the registered providers and the one used by default."""
+    return ProvidersResponse(
+        default_provider=settings.default_provider,
+        providers=registry.list_names(),
+    )

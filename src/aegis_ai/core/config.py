@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     app_name: str = "aegis-ai-gateway"
     app_env: str = "development"
     log_level: str = "INFO"
+    default_provider: str = "mock"
     default_model: str = "gpt-4o-mini"
 
 
