@@ -25,7 +25,3 @@ venv/
 # OS
 Thumbs.db
 .DS_Store
-
-# Local-only
-.claude/
-CLAUDE.md
