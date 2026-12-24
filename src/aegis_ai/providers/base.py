@@ -1,0 +1,37 @@
+from abc import ABC, abstractmethod
+
+from aegis_ai.schemas import ChatCompletionRequest, ChatCompletionResponse
+
+
+class ProviderError(Exception):
+    """Base class for every failure raised by the provider layer."""
+
+
+class ProviderNotFoundError(ProviderError):
+    """The requested provider is not registered."""
+
+
+class ProviderTimeoutError(ProviderError):
+    """The provider did not answer in time."""
+
+
+class ProviderUnavailableError(ProviderError):
+    """The provider could not be reached or refused to serve the request."""
+
+
+class BaseLLMProvider(ABC):
+    """Common interface for LLM backends.
+
+    Implementations translate the gateway schema to and from their own wire format and raise
+    ProviderError subclasses on failure, so callers never handle backend-specific exceptions.
+    """
+
+    name: str
+
+    @abstractmethod
+    async def complete(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
+        """Return the completion for a chat request."""
+
+    @abstractmethod
+    async def health_check(self) -> bool:
+        """Return whether the provider can currently serve requests."""
