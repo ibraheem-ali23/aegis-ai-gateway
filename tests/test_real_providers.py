@@ -1,5 +1,7 @@
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from typing import Any
 
 import httpx
@@ -14,6 +16,7 @@ from aegis_ai.providers import (
     ProviderTimeoutError,
     ProviderUnavailableError,
 )
+from aegis_ai.providers.http import parse_retry_after
 from aegis_ai.schemas import ChatCompletionRequest
 
 API_KEY = "test-key"
@@ -85,10 +88,17 @@ GEMINI_REPLY = {
 class Upstream:
     """Fake vendor API that records requests and answers with a fixed response or error."""
 
-    def __init__(self, reply: Any = None, status: int = 200, error: Exception | None = None):
+    def __init__(
+        self,
+        reply: Any = None,
+        status: int = 200,
+        error: Exception | None = None,
+        headers: dict[str, str] | None = None,
+    ):
         self.reply = reply
         self.status = status
         self.error = error
+        self.headers = headers
         self.requests: list[httpx.Request] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -96,8 +106,8 @@ class Upstream:
         if self.error is not None:
             raise self.error
         if isinstance(self.reply, str):
-            return httpx.Response(self.status, text=self.reply)
-        return httpx.Response(self.status, json=self.reply)
+            return httpx.Response(self.status, text=self.reply, headers=self.headers)
+        return httpx.Response(self.status, json=self.reply, headers=self.headers)
 
     @property
     def payload(self) -> dict[str, Any]:
@@ -173,6 +183,34 @@ async def test_reply_is_translated(build: ProviderFactory, reply: dict, model: s
     }
 
 
+@pytest.mark.parametrize(
+    ("build", "reply", "section"),
+    [
+        (openai, OPENAI_REPLY, None),
+        (ollama, OLLAMA_REPLY, "options"),
+        (gemini, GEMINI_REPLY, "generationConfig"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({}, {}),
+        ({"temperature": None}, {}),
+        ({"temperature": 0.0}, {"temperature": 0.0}),
+        ({"temperature": 0.7}, {"temperature": 0.7}),
+    ],
+)
+async def test_temperature_is_sent_only_when_requested(
+    build: ProviderFactory, reply: dict, section: str | None, overrides: dict, expected: dict
+) -> None:
+    upstream = Upstream(reply)
+
+    await build(upstream).complete(make_request(**overrides))
+
+    sent = upstream.payload[section] if section else upstream.payload
+    assert {key: value for key, value in sent.items() if key == "temperature"} == expected
+
+
 async def test_openai_minimal_request() -> None:
     upstream = Upstream(OPENAI_REPLY)
 
@@ -185,7 +223,6 @@ async def test_openai_minimal_request() -> None:
     assert upstream.payload == {
         "model": "gpt-4o-mini",
         "messages": [{"role": "user", "content": "Hello"}],
-        "temperature": 0.7,
     }
 
 
@@ -332,7 +369,7 @@ async def test_gemini_json_output(response_format: dict, expected: dict) -> None
 
     await gemini(upstream).complete(make_request(response_format=response_format))
 
-    assert upstream.payload["generationConfig"] == {"temperature": 0.7, **expected}
+    assert upstream.payload["generationConfig"] == expected
 
 
 @pytest.mark.parametrize(
@@ -637,6 +674,61 @@ async def test_http_errors(
 
     assert type(exc_info.value) is expected
     assert API_KEY not in str(exc_info.value)
+
+
+NOW = datetime(2026, 12, 27, 12, 0, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("2", 2.0),
+        ("1.5", 1.5),
+        ("0", 0.0),
+        ("Sun, 27 Dec 2026 12:00:30 GMT", 30.0),
+        ("Sun, 27 Dec 2026 14:00:30 +0200", 30.0),
+        ("Sun, 27 Dec 2026 12:00:30 -0000", 30.0),
+        ("Sun, 27 Dec 2026 11:59:59 GMT", None),
+        ("Sun, 27 Dec 2026 12:00:30 +99999999999999", None),
+        ("-1", None),
+        ("nan", None),
+        ("inf", None),
+        ("soon", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_parse_retry_after(value: str | None, expected: float | None) -> None:
+    assert parse_retry_after(value, now=NOW) == expected
+
+
+def test_parse_retry_after_date_is_relative_to_the_current_time() -> None:
+    header = format_datetime(datetime.now(UTC) + timedelta(minutes=10), usegmt=True)
+
+    assert parse_retry_after(header) == pytest.approx(600, abs=5)
+
+
+@all_providers
+@pytest.mark.parametrize(
+    ("status", "header", "expected"),
+    [
+        (429, "2", 2.0),
+        (503, "1.5", 1.5),
+        (429, "soon", None),
+        (429, "-5", None),
+        (429, None, None),
+        (500, "2", None),
+    ],
+)
+async def test_retry_after_is_attached_to_the_error(
+    build: ProviderFactory, status: int, header: str | None, expected: float | None
+) -> None:
+    headers = {"Retry-After": header} if header else None
+
+    with pytest.raises(ProviderUnavailableError) as exc_info:
+        await build(Upstream({}, status=status, headers=headers)).complete(make_request())
+
+    assert exc_info.value.retry_after == expected
 
 
 @all_providers

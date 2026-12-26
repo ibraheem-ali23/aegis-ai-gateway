@@ -124,6 +124,14 @@ def test_specific_errors_are_provider_errors(error_type: type[Exception]) -> Non
     assert issubclass(error_type, ProviderError)
 
 
+def test_unavailable_error_carries_an_optional_delay() -> None:
+    assert ProviderUnavailableError().retry_after is None
+    assert ProviderUnavailableError("down").retry_after is None
+
+    error = ProviderUnavailableError("down", retry_after=2.5)
+    assert (str(error), error.retry_after) == ("down", 2.5)
+
+
 def test_base_provider_cannot_be_instantiated() -> None:
     with pytest.raises(TypeError):
         BaseLLMProvider()

@@ -60,7 +60,9 @@ class GeminiProvider(HTTPLLMProvider):
     def _build_request(
         self, request: ChatCompletionRequest, model: str
     ) -> tuple[str, dict[str, Any]]:
-        generation_config: dict[str, Any] = {"temperature": request.temperature}
+        generation_config: dict[str, Any] = {}
+        if request.temperature is not None:
+            generation_config["temperature"] = request.temperature
         if request.max_tokens is not None:
             generation_config["maxOutputTokens"] = request.max_tokens
         response_format = request.response_format or {}

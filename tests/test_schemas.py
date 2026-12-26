@@ -27,7 +27,7 @@ def test_request_applies_defaults() -> None:
 
     assert request.model is None
     assert request.messages == [ChatMessage(role="user", content="Hello")]
-    assert request.temperature == 0.7
+    assert request.temperature is None
     assert request.max_tokens is None
     assert request.stream is False
     assert request.tools is None
@@ -97,8 +97,8 @@ def test_empty_message_content_is_rejected(message: dict[str, Any]) -> None:
         ChatMessage.model_validate(message)
 
 
-@pytest.mark.parametrize("temperature", [0.0, 2.0])
-def test_request_accepts_temperature_bounds(temperature: float) -> None:
+@pytest.mark.parametrize("temperature", [None, 0.0, 2.0])
+def test_request_accepts_temperature(temperature: float | None) -> None:
     request = ChatCompletionRequest.model_validate(
         {"messages": [USER_MESSAGE], "temperature": temperature}
     )

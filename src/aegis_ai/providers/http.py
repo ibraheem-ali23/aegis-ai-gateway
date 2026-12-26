@@ -1,8 +1,11 @@
 import json
+import math
 import time
 from abc import abstractmethod
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 from uuid import uuid4
 
@@ -112,7 +115,13 @@ class HTTPLLMProvider(BaseLLMProvider):
         if response.is_success:
             return
         message = f"{self.name} returned HTTP {response.status_code}"
-        if response.status_code == httpx.codes.TOO_MANY_REQUESTS or response.is_server_error:
+        if response.status_code in (
+            httpx.codes.TOO_MANY_REQUESTS,
+            httpx.codes.SERVICE_UNAVAILABLE,
+        ):
+            retry_after = parse_retry_after(response.headers.get("Retry-After"))
+            raise ProviderUnavailableError(message, retry_after=retry_after)
+        if response.is_server_error:
             raise ProviderUnavailableError(message)
         raise ProviderError(message)
 
@@ -154,6 +163,23 @@ class HTTPLLMProvider(BaseLLMProvider):
                 total_tokens=prompt_tokens + completion_tokens,
             ),
         )
+
+
+def parse_retry_after(value: str | None, now: datetime | None = None) -> float | None:
+    """Return the seconds a Retry-After header asks to wait, or None if it is missing or invalid."""
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+        except (ValueError, OverflowError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=UTC)
+        seconds = (retry_at - (now or datetime.now(UTC))).total_seconds()
+    return seconds if 0 <= seconds < math.inf else None
 
 
 def new_id(prefix: str) -> str:

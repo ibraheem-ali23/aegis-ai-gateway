@@ -47,6 +47,7 @@ class OpenAIProvider(HTTPLLMProvider):
             for message in request.messages
         ]
         optional = {
+            "temperature": request.temperature,
             "max_tokens": request.max_tokens,
             "tools": request.tools,
             "tool_choice": request.tool_choice,
@@ -55,7 +56,6 @@ class OpenAIProvider(HTTPLLMProvider):
         return "/chat/completions", {
             "model": model,
             "messages": messages,
-            "temperature": request.temperature,
             **{key: value for key, value in optional.items() if value is not None},
         }
 

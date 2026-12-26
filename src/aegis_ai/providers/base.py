@@ -16,7 +16,14 @@ class ProviderTimeoutError(ProviderError):
 
 
 class ProviderUnavailableError(ProviderError):
-    """The provider could not be reached or refused to serve the request."""
+    """The provider could not be reached or refused to serve the request.
+
+    retry_after is the number of seconds the provider asked callers to wait, if it said so.
+    """
+
+    def __init__(self, *args: object, retry_after: float | None = None) -> None:
+        super().__init__(*args)
+        self.retry_after = retry_after
 
 
 class BaseLLMProvider(ABC):

@@ -26,7 +26,9 @@ class OllamaProvider(HTTPLLMProvider):
     def _build_request(
         self, request: ChatCompletionRequest, model: str
     ) -> tuple[str, dict[str, Any]]:
-        options: dict[str, Any] = {"temperature": request.temperature}
+        options: dict[str, Any] = {}
+        if request.temperature is not None:
+            options["temperature"] = request.temperature
         if request.max_tokens is not None:
             options["num_predict"] = request.max_tokens
 
