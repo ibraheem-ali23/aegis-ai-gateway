@@ -10,7 +10,7 @@ from aegis_ai.providers.mock import MockLLMProvider
 from aegis_ai.providers.model_map import resolve_model
 from aegis_ai.providers.ollama import OllamaProvider
 from aegis_ai.providers.openai import OpenAIProvider
-from aegis_ai.providers.registry import ProviderRegistry
+from aegis_ai.providers.registry import ProviderRegistry, build_provider_registry
 
 __all__ = [
     "BaseLLMProvider",
@@ -23,5 +23,6 @@ __all__ = [
     "ProviderRegistry",
     "ProviderTimeoutError",
     "ProviderUnavailableError",
+    "build_provider_registry",
     "resolve_model",
 ]

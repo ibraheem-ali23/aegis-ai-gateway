@@ -4,27 +4,39 @@ AegisAI is a gateway that sits between applications and LLM providers. Clients t
 the gateway decides which model serves the request, what happens when a provider fails, whether a
 cached answer is good enough, and what is allowed in and out.
 
-The project is in early development. The gateway serves OpenAI-compatible chat completions through a
-common provider interface, currently backed by an offline mock provider. The components marked as
-planned below are being built on top of it.
+It runs as a standalone service next to any application that speaks the OpenAI chat completions
+format, regardless of language. Provider keys, prompts, and responses stay inside the deployment
+except for the calls to the providers you enable.
+
+The project is in early development. Chat completions work today against OpenAI, Gemini, Ollama, and
+an offline mock provider. The components marked as planned below are being built on top of that.
 
 ## Architecture
 
 ```
-client ──> FastAPI ──> guardrails ──> semantic cache ──> router ──> provider adapters
-                            │               │              │               │
-                            └───────────────┴── observability ─────────────┘
+client ──> auth ──> input guardrails ──> semantic cache ──> router ──> provider adapters
+                                                                              │
+client <── telemetry <── output guardrails <── retry, fallback, circuit breaker
 ```
 
 | Component | Responsibility | Status |
 | --- | --- | --- |
 | Service core | Typed settings, health endpoint, application setup | Available |
-| Chat completions API | OpenAI-compatible endpoint, provider interface and registry, offline mock provider | Available |
-| Multi-provider gateway | One request/response schema over several providers, with timeouts, retries, and ordered fallback | Planned |
-| Cost-aware routing | Send each request to the cheapest model that meets its quality and latency needs | Planned |
-| Semantic caching | Reuse responses for equivalent prompts using embedding similarity | Planned |
-| Guardrails | Redact PII and reject prompt-injection attempts before a request leaves the gateway | Planned |
-| Observability | Structured logs, latency and token metrics, and per-request cost | Planned |
+| Chat completions API | OpenAI-compatible endpoint with tool calls and JSON output | Available |
+| Provider adapters | `mock`, `openai`, `ollama`, and `gemini` behind one schema, with per-provider model mapping | Available |
+| Provider selection | Default provider from configuration, or per request with the `X-Aegis-Provider` header | Available |
+| Privacy default | No prompt or response text in logs (`LOG_PROMPTS=false`) | Available |
+| Retry and fallback | Exponential backoff and an ordered chain of providers | Planned |
+| Circuit breaker | Stop calling a provider that keeps failing until it recovers | Planned |
+| Streaming | Server-sent events for `"stream": true` | Planned |
+| Cost-aware and shadow routing | Send each request to the cheapest suitable model, and compare models on mirrored traffic | Planned |
+| Semantic cache | Reuse responses for equivalent prompts, isolated per tenant | Planned |
+| Reversible PII vault and sovereign routing | Replace PII with placeholders and restore it in the reply, or keep sensitive requests on local models | Planned |
+| Bilingual guardrails | Detect prompt injection and regional PII in Arabic and English | Planned |
+| Tool-call policy firewall | Check tool calls against an allowlist before returning them | Planned |
+| JSON auto-repair | Fix malformed JSON output from smaller models | Planned |
+| Virtual keys, rate limits, and budgets | Authenticate tenants and cap their usage | Planned |
+| Telemetry and dashboard | Tokens, cost, latency, and cache metrics without storing prompt text | Planned |
 | Eval harness | Score routing, cache, and guardrail changes against fixed datasets to catch regressions | Planned |
 
 ## Local setup
@@ -61,8 +73,20 @@ to override the defaults.
 | `APP_ENV` | `development` | Deployment environment |
 | `LOG_LEVEL` | `INFO` | Log verbosity |
 | `LOG_PROMPTS` | `false` | Allow prompt and response text in logs |
-| `DEFAULT_PROVIDER` | `mock` | Provider that serves chat completions |
+| `DEFAULT_PROVIDER` | `mock` | Provider used when a request does not select one |
 | `DEFAULT_MODEL` | `auto` | Model used when a request does not specify one; `auto` selects the provider's default |
+| `PROVIDER_TIMEOUT_SECONDS` | `30.0` | Timeout for calls to a provider |
+| `OPENAI_API_KEY` | | Enables `openai` |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Any server with an OpenAI-compatible API |
+| `OPENAI_DEFAULT_MODEL` | `gpt-4o-mini` | |
+| `GEMINI_API_KEY` | | Enables `gemini` |
+| `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta` | |
+| `GEMINI_DEFAULT_MODEL` | `gemini-3.6-flash` | |
+| `OLLAMA_BASE_URL` | | Enables `ollama`, for example `http://localhost:11434` |
+| `OLLAMA_DEFAULT_MODEL` | `llama3.2` | Must be pulled on the Ollama host |
+
+The gateway does not authenticate clients yet, so keep it on a private network once a provider key is
+configured.
 
 ## Running the server
 
@@ -105,9 +129,28 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 }
 ```
 
-The `X-Aegis-Provider` response header names the provider that served the request. Provider failures
-return 404 (provider not registered), 502 (provider error), or 504 (provider timeout). Requests with
-`"stream": true` return 501 until streaming is implemented.
+Existing OpenAI clients only need a different base URL:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="unused")
+client.chat.completions.create(
+    model="auto",
+    messages=[{"role": "user", "content": "Hello"}],
+    extra_headers={"X-Aegis-Provider": "ollama"},
+)
+```
+
+The optional `X-Aegis-Provider` request header selects a registered provider, and the response header
+of the same name reports which one served the request.
+
+`model` accepts a provider's own model name, `auto` for the provider's default, or the tiers `fast`
+and `flagship`. A model of another vendor is translated to the closest equivalent, so the same request
+works with every provider. The `model` field of the response names the model that answered.
+
+Provider failures return 404 (provider not registered), 502 (provider error), or 504 (provider
+timeout). Requests with `"stream": true` return 501 until streaming is implemented.
 
 ## Tests
 

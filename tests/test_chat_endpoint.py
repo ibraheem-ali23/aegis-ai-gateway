@@ -8,28 +8,64 @@ from aegis_ai.api.routes import get_provider_registry
 from aegis_ai.core.config import Settings, get_settings
 from aegis_ai.main import app
 from aegis_ai.providers import (
+    BaseLLMProvider,
     MockLLMProvider,
     ProviderError,
     ProviderNotFoundError,
     ProviderRegistry,
     ProviderTimeoutError,
     ProviderUnavailableError,
+    build_provider_registry,
 )
-from aegis_ai.schemas import ChatCompletionResponse
+from aegis_ai.schemas import (
+    ChatChoice,
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    ResponseMessage,
+    ToolCall,
+    ToolFunctionCall,
+    UsageInfo,
+)
 
 CHAT_URL = "/v1/chat/completions"
 MESSAGES = [{"role": "user", "content": "Hello gateway"}]
 
 
-def use_settings(default_provider: str = "mock") -> None:
-    app.dependency_overrides[get_settings] = lambda: Settings(
-        default_provider=default_provider, default_model="configured-model"
-    )
+class FixedReplyProvider(BaseLLMProvider):
+    """Provider that returns a given message and records the model it was asked for."""
+
+    name = "fixed"
+
+    def __init__(self, message: ResponseMessage) -> None:
+        self.message = message
+        self.requested_model: str | None = None
+
+    async def complete(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
+        self.requested_model = request.model
+        return ChatCompletionResponse(
+            id="chatcmpl-1",
+            created=1700000000,
+            model="fixed-model",
+            provider=self.name,
+            choices=[ChatChoice(message=self.message)],
+            usage=UsageInfo(prompt_tokens=1, completion_tokens=0, total_tokens=1),
+        )
+
+    async def health_check(self) -> bool:
+        return True
 
 
-def use_provider(provider: MockLLMProvider) -> None:
+def use_settings(**overrides: Any) -> None:
+    settings = Settings(**{"default_model": "configured-model", **overrides})
+    registry = build_provider_registry(settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_provider_registry] = lambda: registry
+
+
+def use_providers(*providers: BaseLLMProvider) -> None:
     registry = ProviderRegistry()
-    registry.register(provider)
+    for provider in providers:
+        registry.register(provider)
     app.dependency_overrides[get_provider_registry] = lambda: registry
 
 
@@ -114,7 +150,7 @@ def test_chat_completion_streaming_is_not_implemented(client: TestClient) -> Non
 def test_chat_completion_maps_provider_errors(
     client: TestClient, error: ProviderError, status_code: int, detail: str
 ) -> None:
-    use_provider(MockLLMProvider(fail_with=error))
+    use_providers(MockLLMProvider(fail_with=error))
 
     response = client.post(CHAT_URL, json={"messages": MESSAGES})
 
@@ -136,3 +172,129 @@ def test_list_providers(client: TestClient) -> None:
 
     assert response.status_code == 200
     assert response.json() == {"default_provider": "mock", "providers": ["mock"]}
+
+
+def test_list_providers_includes_configured_providers(client: TestClient) -> None:
+    use_settings(default_provider="ollama", ollama_base_url="http://ollama.test")
+
+    response = client.get("/v1/providers")
+
+    assert response.json() == {"default_provider": "ollama", "providers": ["mock", "ollama"]}
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        ({}, ["mock"]),
+        ({"openai_api_key": "", "gemini_api_key": "", "ollama_base_url": ""}, ["mock"]),
+        ({"openai_api_key": "test-key"}, ["mock", "openai"]),
+        ({"gemini_api_key": "test-key"}, ["mock", "gemini"]),
+        ({"ollama_base_url": "http://ollama.test"}, ["mock", "ollama"]),
+        (
+            {
+                "openai_api_key": "test-key",
+                "gemini_api_key": "test-key",
+                "ollama_base_url": "http://ollama.test",
+            },
+            ["mock", "openai", "gemini", "ollama"],
+        ),
+    ],
+)
+def test_registry_contains_configured_providers(
+    configured: dict[str, str], expected: list[str]
+) -> None:
+    assert build_provider_registry(Settings(**configured)).list_names() == expected
+
+
+def test_registry_passes_settings_to_providers() -> None:
+    settings = Settings(
+        provider_timeout_seconds=5,
+        openai_api_key="test-key",
+        openai_base_url="http://openai.test/v1",
+        openai_default_model="openai-model",
+        gemini_api_key="test-key",
+        gemini_base_url="http://gemini.test",
+        gemini_default_model="gemini-model",
+        ollama_base_url="http://ollama.test",
+        ollama_default_model="ollama-model",
+    )
+    registry = build_provider_registry(settings)
+
+    providers = [registry.get(name) for name in ("openai", "gemini", "ollama")]
+    assert [(p.base_url, p.default_model, p.timeout) for p in providers] == [
+        ("http://openai.test/v1", "openai-model", 5.0),
+        ("http://gemini.test", "gemini-model", 5.0),
+        ("http://ollama.test", "ollama-model", 5.0),
+    ]
+
+
+def test_provider_header_selects_provider(client: TestClient) -> None:
+    fixed = FixedReplyProvider(ResponseMessage(content="From fixed"))
+    use_providers(MockLLMProvider(), fixed)
+
+    selected = client.post(
+        CHAT_URL,
+        json={"model": "gpt-4o", "messages": MESSAGES},
+        headers={"X-Aegis-Provider": "fixed"},
+    )
+    default = client.post(CHAT_URL, json={"messages": MESSAGES})
+
+    assert selected.status_code == 200
+    assert selected.headers["X-Aegis-Provider"] == "fixed"
+    assert selected.json()["provider"] == "fixed"
+    assert fixed.requested_model == "gpt-4o"
+    assert default.headers["X-Aegis-Provider"] == "mock"
+
+
+def test_empty_provider_header_uses_default(client: TestClient) -> None:
+    response = client.post(CHAT_URL, json={"messages": MESSAGES}, headers={"X-Aegis-Provider": ""})
+
+    assert response.status_code == 200
+    assert response.headers["X-Aegis-Provider"] == "mock"
+
+
+@pytest.mark.parametrize("provider", ["unknown", "openai"])
+def test_provider_header_with_unregistered_provider(client: TestClient, provider: str) -> None:
+    response = client.post(
+        CHAT_URL, json={"messages": MESSAGES}, headers={"X-Aegis-Provider": provider}
+    )
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": f"Provider '{provider}' is not registered"}
+
+
+def test_empty_provider_reply_is_returned(client: TestClient) -> None:
+    use_providers(FixedReplyProvider(ResponseMessage()))
+
+    response = client.post(
+        CHAT_URL, json={"messages": MESSAGES}, headers={"X-Aegis-Provider": "fixed"}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["choices"] == [
+        {"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}
+    ]
+
+
+def test_tool_calls_are_returned(client: TestClient) -> None:
+    function = ToolFunctionCall(name="get_weather", arguments='{"city": "Cairo"}')
+    use_providers(
+        FixedReplyProvider(ResponseMessage(tool_calls=[ToolCall(id="call_1", function=function)]))
+    )
+
+    response = client.post(
+        CHAT_URL, json={"messages": MESSAGES}, headers={"X-Aegis-Provider": "fixed"}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"] == {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": '{"city": "Cairo"}'},
+            }
+        ],
+    }

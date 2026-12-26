@@ -1,4 +1,9 @@
+from aegis_ai.core.config import Settings
 from aegis_ai.providers.base import BaseLLMProvider, ProviderNotFoundError
+from aegis_ai.providers.gemini import GeminiProvider
+from aegis_ai.providers.mock import MockLLMProvider
+from aegis_ai.providers.ollama import OllamaProvider
+from aegis_ai.providers.openai import OpenAIProvider
 
 
 class ProviderRegistry:
@@ -24,3 +29,36 @@ class ProviderRegistry:
     def get_default(self, default_name: str) -> BaseLLMProvider:
         """Return the provider configured as the default."""
         return self.get(default_name)
+
+
+def build_provider_registry(settings: Settings) -> ProviderRegistry:
+    """Register the mock provider and every real provider that is configured."""
+    registry = ProviderRegistry()
+    registry.register(MockLLMProvider())
+    if settings.openai_api_key:
+        registry.register(
+            OpenAIProvider(
+                api_key=settings.openai_api_key,
+                base_url=settings.openai_base_url,
+                default_model=settings.openai_default_model,
+                timeout=settings.provider_timeout_seconds,
+            )
+        )
+    if settings.gemini_api_key:
+        registry.register(
+            GeminiProvider(
+                api_key=settings.gemini_api_key,
+                base_url=settings.gemini_base_url,
+                default_model=settings.gemini_default_model,
+                timeout=settings.provider_timeout_seconds,
+            )
+        )
+    if settings.ollama_base_url:
+        registry.register(
+            OllamaProvider(
+                base_url=settings.ollama_base_url,
+                default_model=settings.ollama_default_model,
+                timeout=settings.provider_timeout_seconds,
+            )
+        )
+    return registry

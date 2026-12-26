@@ -1,16 +1,16 @@
 from functools import lru_cache
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from pydantic import BaseModel
 
 from aegis_ai.core.config import Settings, get_settings
 from aegis_ai.providers import (
-    MockLLMProvider,
     ProviderError,
     ProviderNotFoundError,
     ProviderRegistry,
     ProviderTimeoutError,
+    build_provider_registry,
 )
 from aegis_ai.schemas import ChatCompletionRequest, ChatCompletionResponse
 
@@ -27,9 +27,7 @@ class ProvidersResponse(BaseModel):
 @lru_cache
 def get_provider_registry() -> ProviderRegistry:
     """Return the process-wide provider registry."""
-    registry = ProviderRegistry()
-    registry.register(MockLLMProvider())
-    return registry
+    return build_provider_registry(get_settings())
 
 
 SettingsDep = Annotated[Settings, Depends(get_settings)]
@@ -53,8 +51,13 @@ async def create_chat_completion(
     response: Response,
     settings: SettingsDep,
     registry: RegistryDep,
+    provider_name: Annotated[str | None, Header(alias=PROVIDER_HEADER)] = None,
 ) -> ChatCompletionResponse:
-    """Serve an OpenAI-compatible chat completion from the default provider."""
+    """Serve an OpenAI-compatible chat completion.
+
+    The X-Aegis-Provider request header selects a registered provider; without it, the default
+    provider serves the request.
+    """
     if request.stream:
         raise HTTPException(
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
@@ -63,7 +66,11 @@ async def create_chat_completion(
 
     resolved = request.model_copy(update={"model": request.model or settings.default_model})
     try:
-        provider = registry.get_default(settings.default_provider)
+        provider = (
+            registry.get(provider_name)
+            if provider_name
+            else registry.get_default(settings.default_provider)
+        )
         completion = await provider.complete(resolved)
     except ProviderError as error:
         raise _to_http_exception(error) from error
