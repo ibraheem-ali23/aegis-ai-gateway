@@ -246,8 +246,10 @@ async def test_hanging_attempt_is_cut_off_at_the_deadline(
     openai = HangingProvider("openai")
     gemini = ScriptedProvider("gemini")
 
+    # The outer timeout fails the test if the deadline does not end the attempt by itself.
     with pytest.raises(DeadlineExceededError):
-        await run(fake_time, openai, gemini, pinned=pinned, request_total_deadline_seconds=1e-6)
+        async with asyncio.timeout(1):
+            await run(fake_time, openai, gemini, pinned=pinned, request_total_deadline_seconds=1e-6)
 
     assert (openai.calls, gemini.calls) == (1, 0)
 

@@ -47,8 +47,9 @@ def test_deadline_tracks_remaining_time(fake_time: FakeTime) -> None:
 async def test_deadline_cancels_a_running_call(fake_time: FakeTime) -> None:
     cancelled = False
 
+    # The outer timeout fails the test if the deadline does not end the call by itself.
     with pytest.raises(DeadlineExceededError, match="total deadline of 1e-06 seconds"):
-        async with Deadline(1e-6, fake_time.clock).enforce():
+        async with asyncio.timeout(1), Deadline(1e-6, fake_time.clock).enforce():
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:

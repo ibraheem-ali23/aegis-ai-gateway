@@ -12,9 +12,11 @@ from aegis_ai.providers import (
     ProviderTimeoutError,
     build_provider_registry,
 )
+from aegis_ai.resilience import ResilientExecutor, build_executor
 from aegis_ai.schemas import ChatCompletionRequest, ChatCompletionResponse
 
 PROVIDER_HEADER = "X-Aegis-Provider"
+FALLBACK_HEADER = "X-Aegis-Fallback-Used"
 
 router = APIRouter(prefix="/v1")
 
@@ -34,6 +36,14 @@ SettingsDep = Annotated[Settings, Depends(get_settings)]
 RegistryDep = Annotated[ProviderRegistry, Depends(get_provider_registry)]
 
 
+def get_executor(settings: SettingsDep, registry: RegistryDep) -> ResilientExecutor:
+    """Return the executor that serves completions with retries and fallback."""
+    return build_executor(settings, registry)
+
+
+ExecutorDep = Annotated[ResilientExecutor, Depends(get_executor)]
+
+
 def _to_http_exception(error: ProviderError) -> HTTPException:
     if isinstance(error, ProviderNotFoundError):
         status_code = status.HTTP_404_NOT_FOUND
@@ -50,13 +60,13 @@ async def create_chat_completion(
     request: ChatCompletionRequest,
     response: Response,
     settings: SettingsDep,
-    registry: RegistryDep,
+    executor: ExecutorDep,
     provider_name: Annotated[str | None, Header(alias=PROVIDER_HEADER)] = None,
 ) -> ChatCompletionResponse:
     """Serve an OpenAI-compatible chat completion.
 
-    The X-Aegis-Provider request header selects a registered provider; without it, the default
-    provider serves the request.
+    The X-Aegis-Provider request header pins the request to a registered provider. Without it, the
+    default provider serves the request and the fallback providers take over if it fails.
     """
     if request.stream:
         raise HTTPException(
@@ -66,17 +76,13 @@ async def create_chat_completion(
 
     resolved = request.model_copy(update={"model": request.model or settings.default_model})
     try:
-        provider = (
-            registry.get(provider_name)
-            if provider_name
-            else registry.get_default(settings.default_provider)
-        )
-        completion = await provider.complete(resolved)
+        result = await executor.execute(resolved, provider_name)
     except ProviderError as error:
         raise _to_http_exception(error) from error
 
-    response.headers[PROVIDER_HEADER] = provider.name
-    return completion
+    response.headers[PROVIDER_HEADER] = result.provider_name
+    response.headers[FALLBACK_HEADER] = "true" if result.fallback_used else "false"
+    return result.response
 
 
 @router.get("/providers")

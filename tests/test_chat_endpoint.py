@@ -56,7 +56,9 @@ class FixedReplyProvider(BaseLLMProvider):
 
 
 def use_settings(**overrides: Any) -> None:
-    settings = Settings(**{"default_model": "configured-model", **overrides})
+    # Without a retry delay, tests of failing providers do not have to wait.
+    defaults = {"default_model": "configured-model", "retry_base_delay_seconds": 0}
+    settings = Settings(**{**defaults, **overrides})
     registry = build_provider_registry(settings)
     app.dependency_overrides[get_settings] = lambda: settings
     app.dependency_overrides[get_provider_registry] = lambda: registry
@@ -83,6 +85,7 @@ def test_chat_completion_happy_path(client: TestClient) -> None:
 
     assert response.status_code == 200
     assert response.headers["X-Aegis-Provider"] == "mock"
+    assert response.headers["X-Aegis-Fallback-Used"] == "false"
 
     body = response.json()
     assert set(body) == {"id", "object", "created", "model", "provider", "choices", "usage"}
@@ -156,6 +159,7 @@ def test_chat_completion_maps_provider_errors(
 
     assert response.status_code == status_code
     assert response.json() == {"detail": detail}
+    assert "X-Aegis-Fallback-Used" not in response.headers
 
 
 def test_chat_completion_with_unregistered_default_provider(client: TestClient) -> None:

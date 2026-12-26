@@ -25,8 +25,8 @@ client <── telemetry <── output guardrails <── retry, fallback, circ
 | Chat completions API | OpenAI-compatible endpoint with tool calls and JSON output | Available |
 | Provider adapters | `mock`, `openai`, `ollama`, and `gemini` behind one schema, with per-provider model mapping | Available |
 | Provider selection | Default provider from configuration, or per request with the `X-Aegis-Provider` header | Available |
+| Retry and fallback | Exponential backoff, an ordered chain of providers, and a deadline for the whole request | Available |
 | Privacy default | No prompt or response text in logs (`LOG_PROMPTS=false`) | Available |
-| Retry and fallback | Exponential backoff and an ordered chain of providers | Planned |
 | Circuit breaker | Stop calling a provider that keeps failing until it recovers | Planned |
 | Streaming | Server-sent events for `"stream": true` | Planned |
 | Cost-aware and shadow routing | Send each request to the cheapest suitable model, and compare models on mirrored traffic | Planned |
@@ -148,15 +148,37 @@ client.chat.completions.create(
 )
 ```
 
-The optional `X-Aegis-Provider` request header selects a registered provider, and the response header
-of the same name reports which one served the request.
+The optional `X-Aegis-Provider` request header pins the request to a registered provider.
+
+These response headers describe how a completion was served:
+
+| Header | Value |
+| --- | --- |
+| `X-Aegis-Provider` | The provider that served the request |
+| `X-Aegis-Fallback-Used` | `true` if a fallback provider replaced the default one, otherwise `false` |
 
 `model` accepts a provider's own model name, `auto` for the provider's default, or the tiers `fast`
 and `flagship`. A model of another vendor is translated to the closest equivalent, so the same request
 works with every provider. The `model` field of the response names the model that answered.
 
-Provider failures return 404 (provider not registered), 502 (provider error), or 504 (provider
-timeout). Requests with `"stream": true` return 501 until streaming is implemented.
+Requests with `"stream": true` return 501 until streaming is implemented.
+
+### Retries and fallback
+
+- Timeouts, network errors, HTTP 429, and HTTP 5xx are retried on the same provider with exponential
+  backoff. If the provider sends `Retry-After`, that delay is used instead.
+- When the default provider keeps failing, the providers in `FALLBACK_PROVIDERS` are tried in order.
+  Providers that are not enabled are skipped, and `mock` is never used as a fallback.
+- A request pinned with `X-Aegis-Provider` is retried but never sent to another provider.
+- Other errors, such as a rejected API key or an invalid request, are returned immediately.
+- `REQUEST_TOTAL_DEADLINE_SECONDS` limits the whole request. A provider that hangs can use up most of
+  it, so lower `PROVIDER_TIMEOUT_SECONDS` if fallbacks must have time to answer.
+
+Fallback sends the prompt to every provider in the chain that it reaches. If the default provider is a
+local model and prompts must not leave your infrastructure, set `FALLBACK_PROVIDERS=none`.
+
+Failed requests return 404 (provider not registered), 502 (provider error), or 504 (provider timeout or
+deadline exceeded).
 
 ## Tests
 
