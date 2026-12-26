@@ -75,7 +75,13 @@ to override the defaults.
 | `LOG_PROMPTS` | `false` | Allow prompt and response text in logs |
 | `DEFAULT_PROVIDER` | `mock` | Provider used when a request does not select one |
 | `DEFAULT_MODEL` | `auto` | Model used when a request does not specify one; `auto` selects the provider's default |
-| `PROVIDER_TIMEOUT_SECONDS` | `30.0` | Timeout for calls to a provider |
+| `PROVIDER_TIMEOUT_SECONDS` | `30.0` | Timeout for a single call to a provider |
+| `RETRY_MAX_ATTEMPTS` | `3` | Attempts per provider, including the first one |
+| `RETRY_BASE_DELAY_SECONDS` | `0.5` | Wait after the first failure; doubles with each further one |
+| `RETRY_MAX_DELAY_SECONDS` | `8.0` | Upper limit for that wait |
+| `RETRY_JITTER` | `true` | Randomize each wait between zero and its computed value |
+| `REQUEST_TOTAL_DEADLINE_SECONDS` | `45.0` | Time limit for a request, including all retries and fallbacks |
+| `FALLBACK_PROVIDERS` | `openai,gemini,ollama` | Providers tried in order when the default one fails; `none` disables fallback |
 | `OPENAI_API_KEY` | | Enables `openai` |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Any server with an OpenAI-compatible API |
 | `OPENAI_DEFAULT_MODEL` | `gpt-4o-mini` | |

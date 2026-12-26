@@ -38,9 +38,47 @@ def test_settings_read_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.ollama_base_url == "http://localhost:11434"
 
 
-def test_timeout_must_be_positive() -> None:
+def test_resilience_defaults() -> None:
+    settings = Settings()
+
+    assert settings.retry_max_attempts == 3
+    assert settings.retry_base_delay_seconds == 0.5
+    assert settings.retry_max_delay_seconds == 8.0
+    assert settings.retry_jitter is True
+    assert settings.request_total_deadline_seconds == 45.0
+    assert settings.fallback_provider_names == ["openai", "gemini", "ollama"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("provider_timeout_seconds", 0),
+        ("retry_max_attempts", 0),
+        ("retry_base_delay_seconds", -0.1),
+        ("retry_max_delay_seconds", -0.1),
+        ("request_total_deadline_seconds", 0),
+    ],
+)
+def test_out_of_range_values_are_rejected(field: str, value: float) -> None:
     with pytest.raises(ValidationError):
-        Settings(provider_timeout_seconds=0)
+        Settings(**{field: value})
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("gemini", ["gemini"]),
+        (" Gemini , OPENAI,, ", ["gemini", "openai"]),
+        ("none", ["none"]),
+        (",", []),
+    ],
+)
+def test_fallback_providers_are_normalized(
+    monkeypatch: pytest.MonkeyPatch, value: str, expected: list[str]
+) -> None:
+    monkeypatch.setenv("FALLBACK_PROVIDERS", value)
+
+    assert Settings().fallback_provider_names == expected
 
 
 def test_api_keys_are_hidden_from_repr() -> None:

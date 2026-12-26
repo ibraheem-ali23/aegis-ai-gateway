@@ -19,6 +19,15 @@ class Settings(BaseSettings):
     default_model: str = "auto"
     provider_timeout_seconds: float = Field(default=30.0, gt=0)
 
+    # Attempts per provider, including the first one.
+    retry_max_attempts: int = Field(default=3, ge=1)
+    retry_base_delay_seconds: float = Field(default=0.5, ge=0)
+    retry_max_delay_seconds: float = Field(default=8.0, ge=0)
+    retry_jitter: bool = True
+    # Covers every attempt, wait, and fallback of a request.
+    request_total_deadline_seconds: float = Field(default=45.0, gt=0)
+    fallback_providers: str = "openai,gemini,ollama"
+
     # API keys are left out of repr so they cannot leak through logs or tracebacks.
     openai_api_key: str | None = Field(default=None, repr=False)
     openai_base_url: str = "https://api.openai.com/v1"
@@ -30,6 +39,12 @@ class Settings(BaseSettings):
 
     ollama_base_url: str | None = None
     ollama_default_model: str = "llama3.2"
+
+    @property
+    def fallback_provider_names(self) -> list[str]:
+        """Return the fallback providers in order, as normalized names."""
+        names = (name.strip().lower() for name in self.fallback_providers.split(","))
+        return [name for name in names if name]
 
 
 @lru_cache

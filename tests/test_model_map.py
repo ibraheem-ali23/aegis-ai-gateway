@@ -1,6 +1,6 @@
 import pytest
 
-from aegis_ai.providers import resolve_model
+from aegis_ai.providers import is_portable_model, resolve_model
 
 DEFAULTS = {
     "mock": "mock-gpt-4o-mini",
@@ -96,3 +96,19 @@ def test_unrecognized_model_passes_through() -> None:
 @pytest.mark.parametrize("requested", [None, "auto", "fast", "flagship", "gpt-4o"])
 def test_unknown_provider_uses_its_default(requested: str | None) -> None:
     assert resolve_model("acme", requested, "acme-1") == "acme-1"
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        (None, True),
+        ("auto", True),
+        ("flagship", True),
+        ("gpt-4o", True),
+        ("gemini-2.0-flash", True),
+        ("llama3.2", True),
+        ("my-custom-model", False),
+    ],
+)
+def test_portable_models(model: str | None, expected: bool) -> None:
+    assert is_portable_model(model) is expected

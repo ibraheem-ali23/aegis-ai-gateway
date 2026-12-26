@@ -30,6 +30,11 @@ def _vendor_of(model: str) -> str | None:
     return None
 
 
+def is_portable_model(model: str | None) -> bool:
+    """Return whether every provider can translate a model name instead of passing it through."""
+    return not model or model in AUTO_ALIASES | TIER_ALIASES or _vendor_of(model) is not None
+
+
 def resolve_model(provider_name: str, requested_model: str | None, provider_default: str) -> str:
     """Return the model ID that a provider should serve for a requested model name.
 
