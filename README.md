@@ -29,7 +29,7 @@ client ──> FastAPI ──> guardrails ──> semantic cache ──> router 
 
 ## Local setup
 
-Requires Python 3.11 or newer.
+Requires Python 3.12 or newer.
 
 ```bash
 git clone https://github.com/ibraheem-ali23/aegis-ai-gateway.git
@@ -60,8 +60,9 @@ to override the defaults.
 | `APP_NAME` | `aegis-ai-gateway` | Service name reported by the API |
 | `APP_ENV` | `development` | Deployment environment |
 | `LOG_LEVEL` | `INFO` | Log verbosity |
+| `LOG_PROMPTS` | `false` | Allow prompt and response text in logs |
 | `DEFAULT_PROVIDER` | `mock` | Provider that serves chat completions |
-| `DEFAULT_MODEL` | `gpt-4o-mini` | Model used when a request does not specify one |
+| `DEFAULT_MODEL` | `auto` | Model used when a request does not specify one; `auto` selects the provider's default |
 
 ## Running the server
 
@@ -91,7 +92,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   "id": "chatcmpl-5f0c6f1e0b7d4c0f9a51c7d0e4b2a913",
   "object": "chat.completion",
   "created": 1766620800,
-  "model": "gpt-4o-mini",
+  "model": "mock-gpt-4o-mini",
   "provider": "mock",
   "choices": [
     {

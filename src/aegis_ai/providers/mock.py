@@ -2,11 +2,12 @@ import time
 from uuid import uuid4
 
 from aegis_ai.providers.base import BaseLLMProvider, ProviderError
+from aegis_ai.providers.model_map import resolve_model
 from aegis_ai.schemas import (
     ChatChoice,
     ChatCompletionRequest,
     ChatCompletionResponse,
-    ChatMessage,
+    ResponseMessage,
     UsageInfo,
 )
 
@@ -14,13 +15,14 @@ CHARS_PER_TOKEN = 4
 
 
 def _estimate_tokens(text: str) -> int:
-    return max(1, len(text) // CHARS_PER_TOKEN)
+    return max(1, len(text) // CHARS_PER_TOKEN) if text else 0
 
 
 class MockLLMProvider(BaseLLMProvider):
     """Offline provider with deterministic replies and optional failure injection."""
 
     name = "mock"
+    is_local = True
 
     def __init__(
         self,
@@ -46,9 +48,9 @@ class MockLLMProvider(BaseLLMProvider):
         return ChatCompletionResponse(
             id=f"chatcmpl-{uuid4().hex}",
             created=int(time.time()),
-            model=request.model or self.default_model,
+            model=resolve_model(self.name, request.model, self.default_model),
             provider=self.name,
-            choices=[ChatChoice(message=ChatMessage(role="assistant", content=reply))],
+            choices=[ChatChoice(message=ResponseMessage(content=reply))],
             usage=UsageInfo(
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,

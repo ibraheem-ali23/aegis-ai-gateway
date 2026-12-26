@@ -47,7 +47,7 @@ def _to_http_exception(error: ProviderError) -> HTTPException:
     return HTTPException(status_code=status_code, detail=str(error) or None)
 
 
-@router.post("/chat/completions")
+@router.post("/chat/completions", response_model_exclude_none=True)
 async def create_chat_completion(
     request: ChatCompletionRequest,
     response: Response,

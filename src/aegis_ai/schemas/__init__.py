@@ -3,6 +3,9 @@ from aegis_ai.schemas.chat import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     ChatMessage,
+    ResponseMessage,
+    ToolCall,
+    ToolFunctionCall,
     UsageInfo,
 )
 
@@ -11,5 +14,8 @@ __all__ = [
     "ChatCompletionRequest",
     "ChatCompletionResponse",
     "ChatMessage",
+    "ResponseMessage",
+    "ToolCall",
+    "ToolFunctionCall",
     "UsageInfo",
 ]

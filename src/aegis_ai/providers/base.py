@@ -27,6 +27,8 @@ class BaseLLMProvider(ABC):
     """
 
     name: str
+    # Whether prompts stay on infrastructure the operator controls.
+    is_local: bool = False
 
     @abstractmethod
     async def complete(self, request: ChatCompletionRequest) -> ChatCompletionResponse:

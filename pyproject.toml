@@ -7,7 +7,7 @@ name = "aegis-ai-gateway"
 version = "0.1.0"
 description = "LLM gateway with multi-provider fallback, cost-aware routing, semantic caching, and guardrails."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 authors = [{ name = "Ibraheem Ali", email = "ebraheemali513@gmail.com" }]
 dependencies = [
     "fastapi>=0.115",
@@ -36,7 +36,7 @@ asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B"]

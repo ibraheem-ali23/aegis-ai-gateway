@@ -52,7 +52,7 @@ def test_chat_completion_happy_path(client: TestClient) -> None:
     assert set(body) == {"id", "object", "created", "model", "provider", "choices", "usage"}
     assert body["id"].startswith("chatcmpl-")
     assert body["object"] == "chat.completion"
-    assert body["model"] == "gpt-4o-mini"
+    assert body["model"] == "mock-gpt-4o-mini"
     assert body["provider"] == "mock"
     assert body["choices"] == [
         {
@@ -74,21 +74,24 @@ def test_chat_completion_uses_default_model_when_omitted(client: TestClient) -> 
 
 
 @pytest.mark.parametrize(
-    ("payload", "field"),
+    ("payload", "location"),
     [
-        pytest.param({"messages": []}, "messages", id="empty-messages"),
+        pytest.param({"messages": []}, ["messages"], id="empty-messages"),
         pytest.param(
-            {"messages": MESSAGES, "temperature": 3.0}, "temperature", id="invalid-temperature"
+            {"messages": [{"role": "user", "content": ""}]}, ["messages", 0], id="empty-content"
+        ),
+        pytest.param(
+            {"messages": MESSAGES, "temperature": 3.0}, ["temperature"], id="invalid-temperature"
         ),
     ],
 )
 def test_chat_completion_rejects_invalid_request(
-    client: TestClient, payload: dict[str, Any], field: str
+    client: TestClient, payload: dict[str, Any], location: list[str | int]
 ) -> None:
     response = client.post(CHAT_URL, json=payload)
 
     assert response.status_code == 422
-    assert [error["loc"] for error in response.json()["detail"]] == [["body", field]]
+    assert [error["loc"] for error in response.json()["detail"]] == [["body", *location]]
 
 
 def test_chat_completion_streaming_is_not_implemented(client: TestClient) -> None:

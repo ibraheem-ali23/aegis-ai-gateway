@@ -6,6 +6,7 @@ from aegis_ai.providers.base import (
     ProviderUnavailableError,
 )
 from aegis_ai.providers.mock import MockLLMProvider
+from aegis_ai.providers.model_map import resolve_model
 from aegis_ai.providers.registry import ProviderRegistry
 
 __all__ = [
@@ -16,4 +17,5 @@ __all__ = [
     "ProviderRegistry",
     "ProviderTimeoutError",
     "ProviderUnavailableError",
+    "resolve_model",
 ]

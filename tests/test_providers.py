@@ -56,12 +56,25 @@ async def test_mock_uses_canned_response() -> None:
     assert response.choices[0].message.content == "Fixed answer"
 
 
+async def test_mock_accepts_empty_canned_response() -> None:
+    response = await MockLLMProvider(canned_response="").complete(make_request())
+
+    assert response.choices[0].message.content == ""
+    assert response.usage.completion_tokens == 0
+
+
+def test_providers_are_remote_unless_declared_local() -> None:
+    assert BaseLLMProvider.is_local is False
+    assert MockLLMProvider.is_local is True
+
+
 async def test_mock_model_selection() -> None:
     provider = MockLLMProvider(default_model="fallback-model")
 
     assert (await provider.complete(make_request())).model == "fallback-model"
     assert (await provider.complete(make_request(model="chosen-model"))).model == "chosen-model"
     assert (await MockLLMProvider().complete(make_request())).model == "mock-gpt-4o-mini"
+    assert (await provider.complete(make_request(model="gpt-4o"))).model == "mock-gpt-4o"
 
 
 async def test_mock_token_accounting() -> None:

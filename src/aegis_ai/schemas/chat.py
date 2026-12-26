@@ -1,11 +1,49 @@
-from typing import Literal
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+class ToolFunctionCall(BaseModel):
+    name: str
+    arguments: str
+
+
+class ToolCall(BaseModel):
+    id: str
+    type: Literal["function"] = "function"
+    function: ToolFunctionCall
+    # Opaque vendor data that clients must send back unchanged, such as Gemini thought signatures.
+    extra_content: dict[str, Any] | None = None
 
 
 class ChatMessage(BaseModel):
-    role: Literal["system", "user", "assistant"]
-    content: str = Field(min_length=1)
+    """A message sent by the client."""
+
+    role: Literal["system", "user", "assistant", "tool"]
+    content: str = ""
+    name: str | None = None
+    tool_call_id: str | None = None
+    tool_calls: list[ToolCall] | None = None
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def _null_content_to_empty(cls, value: Any) -> Any:
+        # OpenAI clients send null content on assistant messages that only carry tool calls.
+        return "" if value is None else value
+
+    @model_validator(mode="after")
+    def _require_content(self) -> Self:
+        if not self.content and not (self.role == "assistant" and self.tool_calls):
+            raise ValueError("content must not be empty")
+        return self
+
+
+class ResponseMessage(BaseModel):
+    """A message returned by a provider, which may be empty or carry only tool calls."""
+
+    role: Literal["assistant"] = "assistant"
+    content: str = ""
+    tool_calls: list[ToolCall] | None = None
 
 
 class ChatCompletionRequest(BaseModel):
@@ -14,6 +52,9 @@ class ChatCompletionRequest(BaseModel):
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     max_tokens: int | None = Field(default=None, gt=0)
     stream: bool = False
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
+    response_format: dict[str, Any] | None = None
 
 
 class UsageInfo(BaseModel):
@@ -24,7 +65,7 @@ class UsageInfo(BaseModel):
 
 class ChatChoice(BaseModel):
     index: int = 0
-    message: ChatMessage
+    message: ResponseMessage
     finish_reason: str = "stop"
 
 
