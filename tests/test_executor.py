@@ -97,9 +97,7 @@ async def test_first_attempt_succeeds(fake_time: FakeTime) -> None:
     assert fake_time.sleeps == []
 
 
-@pytest.mark.parametrize(
-    ("failures", "sleeps"), [([DOWN], [0.5]), ([SLOW], [0.5]), ([DOWN, SLOW], [0.5, 1.0])]
-)
+@pytest.mark.parametrize(("failures", "sleeps"), [([DOWN], [0.5]), ([DOWN, DOWN], [0.5, 1.0])])
 async def test_transient_failure_is_retried(
     fake_time: FakeTime, failures: list[ProviderError], sleeps: list[float]
 ) -> None:
@@ -113,6 +111,45 @@ async def test_transient_failure_is_retried(
     assert result.attempts == openai.calls == len(failures) + 1
     assert gemini.calls == 0
     assert fake_time.sleeps == sleeps
+
+
+async def test_timeout_moves_to_the_next_provider_without_a_retry(fake_time: FakeTime) -> None:
+    openai = ScriptedProvider("openai", DOWN, SLOW, OK)
+    gemini = ScriptedProvider("gemini", SLOW, OK)
+    ollama = ScriptedProvider("ollama")
+
+    result = await run(fake_time, openai, gemini, ollama)
+
+    assert (result.provider_name, result.fallback_used, result.attempts) == ("ollama", True, 4)
+    assert (openai.calls, gemini.calls) == (2, 1)
+    assert fake_time.sleeps == [0.5]
+
+
+@pytest.mark.parametrize("pinned", [None, "gemini"])
+async def test_timeout_is_retried_when_no_other_provider_is_left(
+    fake_time: FakeTime, pinned: str | None
+) -> None:
+    openai = ScriptedProvider("openai", DOWN)
+    gemini = ScriptedProvider("gemini", SLOW, SLOW, OK)
+
+    result = await run(fake_time, openai, gemini, pinned=pinned, retry_base_delay_seconds=0)
+
+    assert result.provider_name == "gemini"
+    assert result.fallback_used is (pinned is None)
+    assert gemini.calls == 3
+
+
+async def test_hanging_primary_leaves_time_for_the_fallback(fake_time: FakeTime) -> None:
+    settings = Settings()
+    openai = ScriptedProvider(
+        "openai", SLOW, on_call=lambda: fake_time.advance(settings.provider_timeout_seconds)
+    )
+    gemini = ScriptedProvider("gemini")
+
+    result = await run(fake_time, openai, gemini)
+
+    assert (result.provider_name, result.attempts) == ("gemini", 2)
+    assert fake_time.now - 1000 < settings.request_total_deadline_seconds
 
 
 async def test_exhausted_retries_raise_the_last_error(fake_time: FakeTime) -> None:
@@ -217,8 +254,8 @@ async def test_deadline_covers_retries_and_fallbacks(fake_time: FakeTime) -> Non
     def slow_call() -> None:
         fake_time.advance(10)
 
-    openai = ScriptedProvider("openai", SLOW, on_call=slow_call)
-    gemini = ScriptedProvider("gemini", SLOW, on_call=slow_call)
+    openai = ScriptedProvider("openai", DOWN, on_call=slow_call)
+    gemini = ScriptedProvider("gemini", DOWN, on_call=slow_call)
     ollama = ScriptedProvider("ollama")
 
     with pytest.raises(DeadlineExceededError, match="total deadline of 45 seconds"):
@@ -254,9 +291,8 @@ async def test_hanging_attempt_is_cut_off_at_the_deadline(
     assert (openai.calls, gemini.calls) == (1, 0)
 
 
-@pytest.mark.parametrize("error", [DOWN, SLOW])
-async def test_fallback_after_exhausted_retries(fake_time: FakeTime, error: ProviderError) -> None:
-    openai = ScriptedProvider("openai", error)
+async def test_fallback_after_exhausted_retries(fake_time: FakeTime) -> None:
+    openai = ScriptedProvider("openai", DOWN)
     gemini = ScriptedProvider("gemini", DOWN, OK)
     ollama = ScriptedProvider("ollama")
 
@@ -273,7 +309,7 @@ async def test_all_providers_exhausted(fake_time: FakeTime) -> None:
     last = ProviderUnavailableError("ollama down")
     providers = [
         ScriptedProvider("openai", DOWN),
-        ScriptedProvider("gemini", SLOW),
+        ScriptedProvider("gemini", DOWN),
         ScriptedProvider("ollama", last),
     ]
 

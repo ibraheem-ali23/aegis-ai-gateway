@@ -58,14 +58,17 @@ class ResilientExecutor:
         """Return the first successful completion.
 
         A pinned provider is retried but never replaced. Without one, the default provider is
-        tried first and then every fallback provider in order.
+        tried first and then every fallback provider in order. A timeout moves on to the next
+        provider without a retry, so that a hanging provider leaves time for the others.
         """
         deadline = Deadline(self._deadline_seconds, self._clock)
         attempts = 0
         last_error: ProviderError = ProviderUnavailableError("No provider is available")
 
-        for position, provider in enumerate(self._select_providers(pinned_provider)):
+        providers = self._select_providers(pinned_provider)
+        for position, provider in enumerate(providers):
             fallback_used = position > 0
+            is_last = position == len(providers) - 1
             if fallback_used and not is_portable_model(request.model):
                 # Only the primary provider can be expected to know a custom model name.
                 request = request.model_copy(update={"model": None})
@@ -88,6 +91,8 @@ class ResilientExecutor:
                     raise
                 except TRANSIENT_ERRORS as error:
                     last_error = error
+                    if isinstance(error, ProviderTimeoutError) and not is_last:
+                        break
                 else:
                     return ExecutionResult(response, provider.name, fallback_used, attempts)
 

@@ -122,9 +122,8 @@ def test_healthy_primary(post: Gateway, upstreams: Upstreams, fake_time: FakeTim
         httpx.Response(429, headers={"Retry-After": "2"}, json={"error": "limited"}),
         UNAVAILABLE,
         httpx.ConnectError("unreachable"),
-        httpx.ReadTimeout("slow"),
     ],
-    ids=["rate-limited", "unavailable", "unreachable", "timeout"],
+    ids=["rate-limited", "unavailable", "unreachable"],
 )
 def test_outage_falls_back_to_the_next_provider(
     post: Gateway, upstreams: Upstreams, fake_time: FakeTime, failure: Outcome
@@ -142,6 +141,26 @@ def test_outage_falls_back_to_the_next_provider(
     assert json.loads(openai_request.content)["model"] == "gpt-4o"
     assert gemini_request.url.path == "/models/gemini-4-carbon:generateContent"
     assert "Authorization" not in gemini_request.headers
+
+
+def test_timeout_falls_back_without_a_retry(
+    post: Gateway, upstreams: Upstreams, fake_time: FakeTime
+) -> None:
+    upstreams.outcomes["openai"] = [httpx.ReadTimeout("slow")]
+
+    assert_served_by(post(), "gemini", fallback=True)
+    assert upstreams.calls == ["openai", "gemini"]
+    assert fake_time.sleeps == []
+
+
+def test_pinned_provider_is_retried_after_a_timeout(post: Gateway, upstreams: Upstreams) -> None:
+    upstreams.outcomes["openai"] = [httpx.ReadTimeout("slow")]
+
+    response = post(provider="openai")
+
+    assert response.status_code == 504
+    assert response.json() == {"detail": "openai did not respond within 30 seconds"}
+    assert upstreams.calls == ["openai"] * 3
 
 
 def test_rate_limited_primary_recovers(

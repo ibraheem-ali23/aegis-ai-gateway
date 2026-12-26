@@ -165,14 +165,17 @@ Requests with `"stream": true` return 501 until streaming is implemented.
 
 ### Retries and fallback
 
-- Timeouts, network errors, HTTP 429, and HTTP 5xx are retried on the same provider with exponential
-  backoff. If the provider sends `Retry-After`, that delay is used instead.
+- Network errors, HTTP 429, and HTTP 5xx are retried on the same provider with exponential backoff. If
+  the provider sends `Retry-After`, that delay is used instead.
+- After a timeout, the request moves to the next provider right away. The same provider is retried only
+  if the request is pinned to it or no other provider is left.
 - When the default provider keeps failing, the providers in `FALLBACK_PROVIDERS` are tried in order.
   Providers that are not enabled are skipped, and `mock` is never used as a fallback.
 - A request pinned with `X-Aegis-Provider` is retried but never sent to another provider.
 - Other errors, such as a rejected API key or an invalid request, are returned immediately.
-- `REQUEST_TOTAL_DEADLINE_SECONDS` limits the whole request. A provider that hangs can use up most of
-  it, so lower `PROVIDER_TIMEOUT_SECONDS` if fallbacks must have time to answer.
+- `REQUEST_TOTAL_DEADLINE_SECONDS` limits the whole request. After a provider hangs for
+  `PROVIDER_TIMEOUT_SECONDS`, the fallbacks share the time that is left; lower that timeout to give
+  them more.
 
 Fallback sends the prompt to every provider in the chain that it reaches. If the default provider is a
 local model and prompts must not leave your infrastructure, set `FALLBACK_PROVIDERS=none`.
