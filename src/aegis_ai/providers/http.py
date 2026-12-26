@@ -1,11 +1,13 @@
 import json
 import math
+import ssl
 import time
 from abc import abstractmethod
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from typing import Any
 from uuid import uuid4
 
@@ -29,6 +31,15 @@ from aegis_ai.schemas import (
 )
 
 
+@lru_cache
+def get_ssl_context() -> ssl.SSLContext:
+    """Return the process-wide TLS configuration.
+
+    Loading the CA certificates is slow and blocks the event loop, so it must not happen per call.
+    """
+    return httpx.create_ssl_context()
+
+
 class HTTPLLMProvider(BaseLLMProvider):
     """Base for providers reached over HTTP.
 
@@ -50,6 +61,8 @@ class HTTPLLMProvider(BaseLLMProvider):
         self.default_model = default_model
         self.timeout = timeout
         self._client = client
+        # Loaded here rather than on the first call, because providers are created in a thread.
+        self._ssl_context = get_ssl_context()
 
     @abstractmethod
     def _build_request(
@@ -87,7 +100,7 @@ class HTTPLLMProvider(BaseLLMProvider):
         if self._client is not None:
             yield self._client
         else:
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(verify=self._ssl_context) as client:
                 yield client
 
     async def _send(

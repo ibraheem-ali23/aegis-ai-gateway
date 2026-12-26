@@ -58,7 +58,7 @@ def upstreams(monkeypatch: pytest.MonkeyPatch) -> Upstreams:
     upstreams = Upstreams()
     real_client = httpx.AsyncClient
     monkeypatch.setattr(
-        httpx, "AsyncClient", lambda: real_client(transport=httpx.MockTransport(upstreams))
+        httpx, "AsyncClient", lambda **_: real_client(transport=httpx.MockTransport(upstreams))
     )
     return upstreams
 

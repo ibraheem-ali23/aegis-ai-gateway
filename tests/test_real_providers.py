@@ -1,4 +1,5 @@
 import json
+import ssl
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
@@ -16,7 +17,7 @@ from aegis_ai.providers import (
     ProviderTimeoutError,
     ProviderUnavailableError,
 )
-from aegis_ai.providers.http import parse_retry_after
+from aegis_ai.providers.http import get_ssl_context, parse_retry_after
 from aegis_ai.schemas import ChatCompletionRequest
 
 API_KEY = "test-key"
@@ -830,7 +831,7 @@ async def test_client_is_created_and_closed_when_not_injected(
     clients: list[httpx.AsyncClient] = []
     real_client = httpx.AsyncClient
 
-    def create_client() -> httpx.AsyncClient:
+    def create_client(**_: Any) -> httpx.AsyncClient:
         clients.append(real_client(transport=httpx.MockTransport(Upstream(OLLAMA_REPLY))))
         return clients[-1]
 
@@ -841,6 +842,33 @@ async def test_client_is_created_and_closed_when_not_injected(
     await provider.health_check()
 
     assert [client.is_closed for client in clients] == [True, True]
+
+
+async def test_certificates_are_loaded_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    contexts: list[ssl.SSLContext] = []
+    real_client = httpx.AsyncClient
+
+    def create_client(*, verify: ssl.SSLContext) -> httpx.AsyncClient:
+        contexts.append(verify)
+        return real_client(transport=httpx.MockTransport(Upstream(OLLAMA_REPLY)))
+
+    monkeypatch.setattr(httpx, "AsyncClient", create_client)
+
+    for _ in range(2):
+        provider = OllamaProvider(base_url="http://ollama.test", default_model="llama3.2")
+        await provider.complete(make_request())
+        await provider.complete(make_request())
+
+    assert len(contexts) == 4
+    assert all(context is get_ssl_context() for context in contexts)
+
+
+def test_shared_certificates_are_verified() -> None:
+    context = get_ssl_context()
+
+    assert context.verify_mode is ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+    assert context.get_ca_certs()
 
 
 async def test_injected_client_stays_open_and_uses_provider_timeout() -> None:
