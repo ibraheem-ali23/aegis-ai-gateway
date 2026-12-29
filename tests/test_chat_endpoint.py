@@ -4,9 +4,8 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from aegis_ai.api.routes import get_provider_registry
 from aegis_ai.core.config import Settings, get_settings
-from aegis_ai.main import app
+from aegis_ai.main import create_app
 from aegis_ai.providers import (
     BaseLLMProvider,
     MockLLMProvider,
@@ -55,29 +54,27 @@ class FixedReplyProvider(BaseLLMProvider):
         return True
 
 
-def use_settings(**overrides: Any) -> None:
+def use_settings(client: TestClient, **overrides: Any) -> None:
     # Without a retry delay, tests of failing providers do not have to wait.
     defaults = {"default_model": "configured-model", "retry_base_delay_seconds": 0}
     settings = Settings(**{**defaults, **overrides})
-    registry = build_provider_registry(settings)
-    app.dependency_overrides[get_settings] = lambda: settings
-    app.dependency_overrides[get_provider_registry] = lambda: registry
+    client.app.dependency_overrides[get_settings] = lambda: settings
+    client.app.state.provider_registry = build_provider_registry(settings)
 
 
-def use_providers(*providers: BaseLLMProvider) -> None:
+def use_providers(client: TestClient, *providers: BaseLLMProvider) -> None:
     registry = ProviderRegistry()
     for provider in providers:
         registry.register(provider)
-    app.dependency_overrides[get_provider_registry] = lambda: registry
+    client.app.state.provider_registry = registry
 
 
 @pytest.fixture
 def client() -> Iterator[TestClient]:
     # Fixed settings keep the assertions independent of the local environment and .env file.
-    use_settings()
-    with TestClient(app) as test_client:
+    with TestClient(create_app()) as test_client:
+        use_settings(test_client)
         yield test_client
-    app.dependency_overrides.clear()
 
 
 def test_chat_completion_happy_path(client: TestClient) -> None:
@@ -153,7 +150,7 @@ def test_chat_completion_streaming_is_not_implemented(client: TestClient) -> Non
 def test_chat_completion_maps_provider_errors(
     client: TestClient, error: ProviderError, status_code: int, detail: str
 ) -> None:
-    use_providers(MockLLMProvider(fail_with=error))
+    use_providers(client, MockLLMProvider(fail_with=error))
 
     response = client.post(CHAT_URL, json={"messages": MESSAGES})
 
@@ -163,7 +160,7 @@ def test_chat_completion_maps_provider_errors(
 
 
 def test_chat_completion_with_unregistered_default_provider(client: TestClient) -> None:
-    use_settings(default_provider="missing")
+    use_settings(client, default_provider="missing")
 
     response = client.post(CHAT_URL, json={"messages": MESSAGES})
 
@@ -179,7 +176,7 @@ def test_list_providers(client: TestClient) -> None:
 
 
 def test_list_providers_includes_configured_providers(client: TestClient) -> None:
-    use_settings(default_provider="ollama", ollama_base_url="http://ollama.test")
+    use_settings(client, default_provider="ollama", ollama_base_url="http://ollama.test")
 
     response = client.get("/v1/providers")
 
@@ -234,7 +231,7 @@ def test_registry_passes_settings_to_providers() -> None:
 
 def test_provider_header_selects_provider(client: TestClient) -> None:
     fixed = FixedReplyProvider(ResponseMessage(content="From fixed"))
-    use_providers(MockLLMProvider(), fixed)
+    use_providers(client, MockLLMProvider(), fixed)
 
     selected = client.post(
         CHAT_URL,
@@ -268,7 +265,7 @@ def test_provider_header_with_unregistered_provider(client: TestClient, provider
 
 
 def test_empty_provider_reply_is_returned(client: TestClient) -> None:
-    use_providers(FixedReplyProvider(ResponseMessage()))
+    use_providers(client, FixedReplyProvider(ResponseMessage()))
 
     response = client.post(
         CHAT_URL, json={"messages": MESSAGES}, headers={"X-Aegis-Provider": "fixed"}
@@ -283,7 +280,8 @@ def test_empty_provider_reply_is_returned(client: TestClient) -> None:
 def test_tool_calls_are_returned(client: TestClient) -> None:
     function = ToolFunctionCall(name="get_weather", arguments='{"city": "Cairo"}')
     use_providers(
-        FixedReplyProvider(ResponseMessage(tool_calls=[ToolCall(id="call_1", function=function)]))
+        client,
+        FixedReplyProvider(ResponseMessage(tool_calls=[ToolCall(id="call_1", function=function)])),
     )
 
     response = client.post(

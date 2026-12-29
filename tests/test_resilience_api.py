@@ -1,104 +1,35 @@
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from typing import Any
 
 import httpx
 import pytest
-from conftest import FakeTime
+from conftest import GEMINI_OK, OPENAI_OK, UNAVAILABLE, FakeTime, GatewayFactory, Outcome, Upstreams
 from fastapi.testclient import TestClient
 
-from aegis_ai.api.routes import get_executor
-from aegis_ai.core.config import Settings, get_settings
-from aegis_ai.main import app
-from aegis_ai.providers import build_provider_registry
-from aegis_ai.resilience import build_executor
-
-OPENAI_OK = httpx.Response(
-    200, json={"choices": [{"message": {"content": "From openai"}, "finish_reason": "stop"}]}
-)
-GEMINI_OK = httpx.Response(
-    200, json={"candidates": [{"content": {"parts": [{"text": "From gemini"}]}}]}
-)
-OLLAMA_OK = httpx.Response(200, json={"message": {"content": "From ollama"}})
-UNAVAILABLE = httpx.Response(503, json={"error": "private upstream detail"})
-
-Outcome = httpx.Response | Exception
+Post = Callable[..., httpx.Response]
 
 
-class Upstreams:
-    """Fake vendor APIs, addressed by host, that play back outcomes; the last one repeats."""
-
-    def __init__(self) -> None:
-        self.outcomes: dict[str, list[Outcome]] = {
-            "openai": [OPENAI_OK],
-            "gemini": [GEMINI_OK],
-            "ollama": [OLLAMA_OK],
-        }
-        self.requests: list[tuple[str, httpx.Request]] = []
-
-    def __call__(self, request: httpx.Request) -> httpx.Response:
-        vendor = request.url.host.removesuffix(".test")
-        outcomes = self.outcomes[vendor]
-        outcome = outcomes[min(self.calls.count(vendor), len(outcomes) - 1)]
-        self.requests.append((vendor, request))
-        if isinstance(outcome, Exception):
-            raise outcome
-        return httpx.Response(outcome.status_code, headers=outcome.headers, content=outcome.content)
-
-    @property
-    def calls(self) -> list[str]:
-        return [vendor for vendor, _ in self.requests]
-
-
-Gateway = Callable[..., httpx.Response]
-
-
-@pytest.fixture
-def upstreams(monkeypatch: pytest.MonkeyPatch) -> Upstreams:
-    upstreams = Upstreams()
-    real_client = httpx.AsyncClient
-    monkeypatch.setattr(
-        httpx, "AsyncClient", lambda **_: real_client(transport=httpx.MockTransport(upstreams))
+def ask(
+    client: TestClient, provider: str | None = None, body: dict[str, Any] | None = None
+) -> httpx.Response:
+    return client.post(
+        "/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "Hello"}], **(body or {})},
+        headers={"X-Aegis-Provider": provider} if provider else {},
     )
-    return upstreams
 
 
 @pytest.fixture
-def post(upstreams: Upstreams, fake_time: FakeTime) -> Iterator[Gateway]:
-    """Send a chat request to a gateway with every provider enabled and openai as the default."""
+def post(start_gateway: GatewayFactory) -> Post:
+    """Send one chat request to a new gateway."""
 
     def send(
         body: dict[str, Any] | None = None, provider: str | None = None, **overrides: Any
     ) -> httpx.Response:
-        settings = Settings(
-            **{
-                "default_provider": "openai",
-                "openai_api_key": "openai-test-key",
-                "openai_base_url": "https://openai.test/v1",
-                "gemini_api_key": "gemini-test-key",
-                "gemini_base_url": "https://gemini.test",
-                "ollama_base_url": "http://ollama.test",
-                "retry_jitter": False,
-                **overrides,
-            }
-        )
-        executor = build_executor(
-            settings,
-            build_provider_registry(settings),
-            sleep=fake_time.sleep,
-            clock=fake_time.clock,
-        )
-        app.dependency_overrides[get_settings] = lambda: settings
-        app.dependency_overrides[get_executor] = lambda: executor
-        return client.post(
-            "/v1/chat/completions",
-            json={"messages": [{"role": "user", "content": "Hello"}], **(body or {})},
-            headers={"X-Aegis-Provider": provider} if provider else {},
-        )
+        return ask(start_gateway(**overrides), provider, body)
 
-    with TestClient(app) as client:
-        yield send
-    app.dependency_overrides.clear()
+    return send
 
 
 def assert_served_by(response: httpx.Response, provider: str, *, fallback: bool) -> None:
@@ -110,7 +41,7 @@ def assert_served_by(response: httpx.Response, provider: str, *, fallback: bool)
     assert body["choices"][0]["message"]["content"] == f"From {provider}"
 
 
-def test_healthy_primary(post: Gateway, upstreams: Upstreams, fake_time: FakeTime) -> None:
+def test_healthy_primary(post: Post, upstreams: Upstreams, fake_time: FakeTime) -> None:
     assert_served_by(post(), "openai", fallback=False)
     assert upstreams.calls == ["openai"]
     assert fake_time.sleeps == []
@@ -126,7 +57,7 @@ def test_healthy_primary(post: Gateway, upstreams: Upstreams, fake_time: FakeTim
     ids=["rate-limited", "unavailable", "unreachable"],
 )
 def test_outage_falls_back_to_the_next_provider(
-    post: Gateway, upstreams: Upstreams, fake_time: FakeTime, failure: Outcome
+    post: Post, upstreams: Upstreams, fake_time: FakeTime, failure: Outcome
 ) -> None:
     upstreams.outcomes["openai"] = [failure]
 
@@ -144,7 +75,7 @@ def test_outage_falls_back_to_the_next_provider(
 
 
 def test_timeout_falls_back_without_a_retry(
-    post: Gateway, upstreams: Upstreams, fake_time: FakeTime
+    post: Post, upstreams: Upstreams, fake_time: FakeTime
 ) -> None:
     upstreams.outcomes["openai"] = [httpx.ReadTimeout("slow")]
 
@@ -153,7 +84,7 @@ def test_timeout_falls_back_without_a_retry(
     assert fake_time.sleeps == []
 
 
-def test_pinned_provider_is_retried_after_a_timeout(post: Gateway, upstreams: Upstreams) -> None:
+def test_pinned_provider_is_retried_after_a_timeout(post: Post, upstreams: Upstreams) -> None:
     upstreams.outcomes["openai"] = [httpx.ReadTimeout("slow")]
 
     response = post(provider="openai")
@@ -164,7 +95,7 @@ def test_pinned_provider_is_retried_after_a_timeout(post: Gateway, upstreams: Up
 
 
 def test_rate_limited_primary_recovers(
-    post: Gateway, upstreams: Upstreams, fake_time: FakeTime
+    post: Post, upstreams: Upstreams, fake_time: FakeTime
 ) -> None:
     limited = httpx.Response(429, headers={"Retry-After": "3.5"})
     upstreams.outcomes["openai"] = [limited, OPENAI_OK]
@@ -174,14 +105,14 @@ def test_rate_limited_primary_recovers(
     assert fake_time.sleeps == [3.5]
 
 
-def test_pinned_provider_recovers_on_retry(post: Gateway, upstreams: Upstreams) -> None:
+def test_pinned_provider_recovers_on_retry(post: Post, upstreams: Upstreams) -> None:
     upstreams.outcomes["gemini"] = [UNAVAILABLE, GEMINI_OK]
 
     assert_served_by(post(provider="gemini"), "gemini", fallback=False)
     assert upstreams.calls == ["gemini", "gemini"]
 
 
-def test_pinned_provider_never_falls_back(post: Gateway, upstreams: Upstreams) -> None:
+def test_pinned_provider_never_falls_back(post: Post, upstreams: Upstreams) -> None:
     upstreams.outcomes["openai"] = [UNAVAILABLE]
 
     response = post(provider="openai")
@@ -191,7 +122,7 @@ def test_pinned_provider_never_falls_back(post: Gateway, upstreams: Upstreams) -
     assert upstreams.calls == ["openai"] * 3
 
 
-def test_pinned_provider_must_be_registered(post: Gateway, upstreams: Upstreams) -> None:
+def test_pinned_provider_must_be_registered(post: Post, upstreams: Upstreams) -> None:
     response = post(provider="unknown")
 
     assert response.status_code == 404
@@ -200,7 +131,7 @@ def test_pinned_provider_must_be_registered(post: Gateway, upstreams: Upstreams)
 
 @pytest.mark.parametrize("status_code", [400, 401, 404])
 def test_rejected_request_is_not_repeated(
-    post: Gateway, upstreams: Upstreams, status_code: int
+    post: Post, upstreams: Upstreams, status_code: int
 ) -> None:
     upstreams.outcomes["openai"] = [httpx.Response(status_code)]
 
@@ -211,7 +142,7 @@ def test_rejected_request_is_not_repeated(
     assert upstreams.calls == ["openai"]
 
 
-def test_total_outage_returns_a_clean_error(post: Gateway, upstreams: Upstreams) -> None:
+def test_total_outage_returns_a_clean_error(post: Post, upstreams: Upstreams) -> None:
     upstreams.outcomes = {vendor: [UNAVAILABLE] for vendor in upstreams.outcomes}
 
     # The mock is registered and listed, but it must not hide the outage.
@@ -225,7 +156,7 @@ def test_total_outage_returns_a_clean_error(post: Gateway, upstreams: Upstreams)
 
 
 def test_deadline_returns_gateway_timeout(
-    post: Gateway, upstreams: Upstreams, fake_time: FakeTime
+    post: Post, upstreams: Upstreams, fake_time: FakeTime
 ) -> None:
     limited = httpx.Response(429, headers={"Retry-After": "20"})
     upstreams.outcomes = {vendor: [limited] for vendor in upstreams.outcomes}
@@ -238,3 +169,45 @@ def test_deadline_returns_gateway_timeout(
     }
     assert upstreams.calls == ["openai", "openai", "gemini", "ollama"]
     assert fake_time.sleeps == [20.0]
+
+
+def test_circuit_state_is_shared_by_the_requests_of_one_application(
+    start_gateway: GatewayFactory, upstreams: Upstreams
+) -> None:
+    upstreams.outcomes["openai"] = [UNAVAILABLE]
+    client = start_gateway(circuit_breaker_failure_threshold=2, retry_max_attempts=1)
+
+    for _ in range(4):
+        assert_served_by(ask(client), "gemini", fallback=True)
+    assert upstreams.calls.count("openai") == 2
+
+    # Another application starts with closed circuits.
+    assert_served_by(ask(start_gateway(retry_max_attempts=1)), "gemini", fallback=True)
+    assert upstreams.calls.count("openai") == 3
+
+
+def test_circuit_recovers_after_the_cooldown(
+    start_gateway: GatewayFactory, upstreams: Upstreams, fake_time: FakeTime
+) -> None:
+    upstreams.outcomes["openai"] = [UNAVAILABLE, OPENAI_OK]
+    client = start_gateway(circuit_breaker_failure_threshold=1, retry_max_attempts=1)
+
+    assert_served_by(ask(client), "gemini", fallback=True)
+    fake_time.advance(29)
+    assert_served_by(ask(client), "gemini", fallback=True)
+    fake_time.advance(1)
+    assert_served_by(ask(client), "openai", fallback=False)
+
+
+def test_local_outage_stays_local_unless_cloud_fallback_is_allowed(
+    start_gateway: GatewayFactory, upstreams: Upstreams
+) -> None:
+    upstreams.outcomes["ollama"] = [UNAVAILABLE]
+
+    blocked = ask(start_gateway(default_provider="ollama"))
+    assert blocked.status_code == 502
+    assert blocked.json() == {"detail": "ollama returned HTTP 503"}
+    assert set(upstreams.calls) == {"ollama"}
+
+    allowed = ask(start_gateway(default_provider="ollama", allow_cloud_fallback_from_local=True))
+    assert_served_by(allowed, "openai", fallback=True)

@@ -26,8 +26,8 @@ client <── telemetry <── output guardrails <── retry, fallback, circ
 | Provider adapters | `mock`, `openai`, `ollama`, and `gemini` behind one schema, with per-provider model mapping | Available |
 | Provider selection | Default provider from configuration, or per request with the `X-Aegis-Provider` header | Available |
 | Retry and fallback | Exponential backoff, an ordered chain of providers, and a deadline for the whole request | Available |
+| Circuit breaker | Stop calling a provider that keeps failing until it recovers | Available |
 | Privacy default | No prompt or response text in logs (`LOG_PROMPTS=false`) | Available |
-| Circuit breaker | Stop calling a provider that keeps failing until it recovers | Planned |
 | Streaming | Server-sent events for `"stream": true` | Planned |
 | Cost-aware and shadow routing | Send each request to the cheapest suitable model, and compare models on mirrored traffic | Planned |
 | Semantic cache | Reuse responses for equivalent prompts, isolated per tenant | Planned |
@@ -82,6 +82,7 @@ to override the defaults.
 | `RETRY_JITTER` | `true` | Randomize each wait between zero and its computed value |
 | `REQUEST_TOTAL_DEADLINE_SECONDS` | `45.0` | Time limit for a request, including all retries and fallbacks |
 | `FALLBACK_PROVIDERS` | `openai,gemini,ollama` | Providers tried in order when the default one fails; `none` disables fallback |
+| `ALLOW_CLOUD_FALLBACK_FROM_LOCAL` | `false` | Let cloud providers take over when the default provider is local |
 | `CIRCUIT_BREAKER_FAILURE_THRESHOLD` | `5` | Failed requests in a row after which a provider is paused |
 | `CIRCUIT_BREAKER_RECOVERY_TIMEOUT_SECONDS` | `30.0` | Length of that pause |
 | `CIRCUIT_BREAKER_MAX_COOLDOWN_SECONDS` | `300.0` | Upper limit when the provider asks for a longer pause with `Retry-After`; not lower than the recovery timeout |
@@ -182,8 +183,31 @@ Requests with `"stream": true` return 501 until streaming is implemented.
   `PROVIDER_TIMEOUT_SECONDS`, the fallbacks share the time that is left; lower that timeout to give
   them more.
 
-Fallback sends the prompt to every provider in the chain that it reaches. If the default provider is a
-local model and prompts must not leave your infrastructure, set `FALLBACK_PROVIDERS=none`.
+Fallback sends the prompt to every provider in the chain that it reaches. If the default provider is
+local (`ollama`), cloud providers are left out of the chain, so an outage does not send prompts to a
+vendor. Set `ALLOW_CLOUD_FALLBACK_FROM_LOCAL=true` to include them. `ollama` counts as local wherever
+`OLLAMA_BASE_URL` points to. Requests pinned with `X-Aegis-Provider` are not affected.
+
+### Circuit breaker
+
+Each provider has a circuit that decides whether it is called at all:
+
+- **Closed:** requests are sent normally. After `CIRCUIT_BREAKER_FAILURE_THRESHOLD` failed requests in
+  a row, the circuit opens. It opens right away if the provider sends a `Retry-After` longer than
+  `CIRCUIT_BREAKER_RECOVERY_TIMEOUT_SECONDS`.
+- **Open:** the provider is not called, and requests go straight to the next provider. This lasts for
+  the recovery timeout, or for `Retry-After` if that is longer, up to
+  `CIRCUIT_BREAKER_MAX_COOLDOWN_SECONDS`.
+- **Half-open:** after the pause, up to `CIRCUIT_BREAKER_HALF_OPEN_MAX_CALLS` requests at a time test
+  the provider. `CIRCUIT_BREAKER_SUCCESS_THRESHOLD` successes in a row close the circuit, and a failure
+  opens it again.
+
+A request counts as one failure after its last attempt on the provider. Rejected requests (HTTP 4xx
+other than 429) do not count, and neither do calls that `REQUEST_TOTAL_DEADLINE_SECONDS` cut off before
+the provider had `PROVIDER_TIMEOUT_SECONDS` to answer. Keep the timeout below the deadline, otherwise a
+hanging provider never opens its circuit.
+
+Circuits are kept in memory, so every server process has its own.
 
 Failed requests return 404 (provider not registered), 502 (provider error), or 504 (provider timeout or
 deadline exceeded).

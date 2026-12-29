@@ -13,12 +13,9 @@ from aegis_ai.providers import (
     ProviderUnavailableError,
     is_portable_model,
 )
+from aegis_ai.resilience.circuit_breaker import CircuitBreakerOpenError, CircuitBreakerRegistry
 from aegis_ai.resilience.retry import Deadline, DeadlineExceededError, RetryPolicy
 from aegis_ai.schemas import ChatCompletionRequest, ChatCompletionResponse
-
-# Failures that another attempt or another provider can fix. Any other ProviderError would fail
-# the same way again, so it is raised immediately.
-TRANSIENT_ERRORS = (ProviderTimeoutError, ProviderUnavailableError)
 
 
 @dataclass(frozen=True)
@@ -31,23 +28,29 @@ class ExecutionResult:
 
 
 class ResilientExecutor:
-    """Serve requests with retries, provider fallback, and a total deadline."""
+    """Serve requests with retries, circuit breakers, provider fallback, and a total deadline."""
 
     def __init__(
         self,
         registry: ProviderRegistry,
+        breakers: CircuitBreakerRegistry,
         *,
         default_provider: str,
         fallback_providers: Iterable[str],
+        allow_cloud_fallback_from_local: bool,
         retry_policy: RetryPolicy,
+        provider_timeout: float,
         deadline_seconds: float,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._registry = registry
+        self._breakers = breakers
         self._default_provider = default_provider
         self._fallback_providers = tuple(fallback_providers)
+        self._allow_cloud_fallback_from_local = allow_cloud_fallback_from_local
         self._retry_policy = retry_policy
+        self._provider_timeout = provider_timeout
         self._deadline_seconds = deadline_seconds
         self._sleep = sleep
         self._clock = clock
@@ -58,44 +61,71 @@ class ResilientExecutor:
         """Return the first successful completion.
 
         A pinned provider is retried but never replaced. Without one, the default provider is
-        tried first and then every fallback provider in order. A timeout moves on to the next
-        provider without a retry, so that a hanging provider leaves time for the others.
+        tried first and then every fallback provider in order. Providers with an open circuit are
+        skipped. A timeout moves on to the next provider without a retry, so that a hanging
+        provider leaves time for the others. Errors other than timeouts and unavailable providers
+        would repeat on every attempt, so they are raised immediately.
         """
         deadline = Deadline(self._deadline_seconds, self._clock)
         attempts = 0
-        last_error: ProviderError = ProviderUnavailableError("No provider is available")
+        last_error: ProviderError | None = None
+        blocked: list[CircuitBreakerOpenError] = []
 
         providers = self._select_providers(pinned_provider)
         for position, provider in enumerate(providers):
+            breaker = self._breakers.get(provider.name)
+            permit = breaker.try_acquire()
+            if permit is None:
+                cooldown = breaker.snapshot().cooldown_remaining_seconds
+                blocked.append(CircuitBreakerOpenError(provider.name, cooldown))
+                continue
+
             fallback_used = position > 0
-            is_last = position == len(providers) - 1
             if fallback_used and not is_portable_model(request.model):
                 # Only the primary provider can be expected to know a custom model name.
                 request = request.model_copy(update={"model": None})
 
-            for attempt_index in range(self._retry_policy.max_attempts):
-                if attempt_index > 0:
-                    delay = self._delay_after(last_error, attempt_index - 1)
-                    if delay >= deadline.remaining():
-                        last_error = ProviderTimeoutError(
-                            f"No time left to retry before the request deadline: {last_error}"
-                        )
-                        break
-                    await self._sleep(delay)
+            # All attempts count as one outcome. Errors that leave this block without recording one,
+            # such as a rejected request, do not affect the circuit.
+            with permit:
+                retry_after: float | None = None
+                timed_out = False
+                for attempt_index in range(self._retry_policy.max_attempts):
+                    if attempt_index > 0:
+                        delay = self._retry_policy.delay(attempt_index - 1, retry_after)
+                        if delay >= deadline.remaining():
+                            last_error = ProviderTimeoutError(
+                                f"No time left to retry before the request deadline: {last_error}"
+                            )
+                            break
+                        await self._sleep(delay)
 
-                attempts += 1
-                try:
-                    async with deadline.enforce():
-                        response = await provider.complete(request)
-                except DeadlineExceededError:
-                    raise
-                except TRANSIENT_ERRORS as error:
-                    last_error = error
-                    if isinstance(error, ProviderTimeoutError) and not is_last:
-                        break
-                else:
-                    return ExecutionResult(response, provider.name, fallback_used, attempts)
+                    attempts += 1
+                    time_left = deadline.remaining()
+                    try:
+                        async with deadline.enforce():
+                            response = await provider.complete(request)
+                    except DeadlineExceededError:
+                        # A provider that never had its full timeout had no fair chance to answer.
+                        if timed_out or time_left >= self._provider_timeout:
+                            permit.record_failure()
+                        raise
+                    except ProviderTimeoutError as error:
+                        last_error, retry_after, timed_out = error, None, True
+                        if self._any_accepts_calls(providers[position + 1 :]):
+                            break
+                    except ProviderUnavailableError as error:
+                        last_error, retry_after = error, error.retry_after
+                        if breaker.policy.opens_immediately(retry_after):
+                            break
+                    else:
+                        permit.record_success()
+                        return ExecutionResult(response, provider.name, fallback_used, attempts)
+                permit.record_failure(retry_after)
 
+        if last_error is None:
+            # No provider was called, so the client should wait for the first one to come back.
+            raise min(blocked, key=lambda error: error.retry_after)
         raise last_error
 
     def _select_providers(self, pinned_provider: str | None) -> list[BaseLLMProvider]:
@@ -106,20 +136,24 @@ class ResilientExecutor:
         registered = self._registry.list_names()
         # The mock would answer a real outage with fake content, so it is never a fallback.
         excluded = (primary.name, MockLLMProvider.name)
-        return [primary] + [
+        fallbacks = [
             self._registry.get(name)
             for name in dict.fromkeys(self._fallback_providers)
             if name in registered and name not in excluded
         ]
+        if primary.is_local and not self._allow_cloud_fallback_from_local:
+            # An outage must not silently send prompts to a vendor that were meant to stay local.
+            fallbacks = [provider for provider in fallbacks if provider.is_local]
+        return [primary, *fallbacks]
 
-    def _delay_after(self, error: ProviderError, attempt_index: int) -> float:
-        retry_after = error.retry_after if isinstance(error, ProviderUnavailableError) else None
-        return self._retry_policy.delay(attempt_index, retry_after)
+    def _any_accepts_calls(self, providers: Iterable[BaseLLMProvider]) -> bool:
+        return any(self._breakers.get(provider.name).accepts_calls() for provider in providers)
 
 
 def build_executor(
     settings: Settings,
     registry: ProviderRegistry,
+    breakers: CircuitBreakerRegistry,
     *,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     clock: Callable[[], float] = time.monotonic,
@@ -127,14 +161,17 @@ def build_executor(
     """Create an executor from the application settings."""
     return ResilientExecutor(
         registry,
+        breakers,
         default_provider=settings.default_provider,
         fallback_providers=settings.fallback_provider_names,
+        allow_cloud_fallback_from_local=settings.allow_cloud_fallback_from_local,
         retry_policy=RetryPolicy(
             max_attempts=settings.retry_max_attempts,
             base_delay=settings.retry_base_delay_seconds,
             max_delay=settings.retry_max_delay_seconds,
             jitter=settings.retry_jitter,
         ),
+        provider_timeout=settings.provider_timeout_seconds,
         deadline_seconds=settings.request_total_deadline_seconds,
         sleep=sleep,
         clock=clock,

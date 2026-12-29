@@ -1,7 +1,6 @@
-from functools import lru_cache
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from pydantic import BaseModel
 
 from aegis_ai.core.config import Settings, get_settings
@@ -10,9 +9,8 @@ from aegis_ai.providers import (
     ProviderNotFoundError,
     ProviderRegistry,
     ProviderTimeoutError,
-    build_provider_registry,
 )
-from aegis_ai.resilience import ResilientExecutor, build_executor
+from aegis_ai.resilience import CircuitBreakerRegistry, ResilientExecutor, build_executor
 from aegis_ai.schemas import ChatCompletionRequest, ChatCompletionResponse
 
 PROVIDER_HEADER = "X-Aegis-Provider"
@@ -26,19 +24,26 @@ class ProvidersResponse(BaseModel):
     providers: list[str]
 
 
-@lru_cache
-def get_provider_registry() -> ProviderRegistry:
-    """Return the process-wide provider registry."""
-    return build_provider_registry(get_settings())
+def get_provider_registry(request: Request) -> ProviderRegistry:
+    """Return the provider registry of the application."""
+    return request.app.state.provider_registry
+
+
+def get_circuit_breakers(request: Request) -> CircuitBreakerRegistry:
+    """Return the circuit breakers of the application."""
+    return request.app.state.circuit_breakers
 
 
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 RegistryDep = Annotated[ProviderRegistry, Depends(get_provider_registry)]
+BreakersDep = Annotated[CircuitBreakerRegistry, Depends(get_circuit_breakers)]
 
 
-def get_executor(settings: SettingsDep, registry: RegistryDep) -> ResilientExecutor:
+def get_executor(
+    settings: SettingsDep, registry: RegistryDep, breakers: BreakersDep
+) -> ResilientExecutor:
     """Return the executor that serves completions with retries and fallback."""
-    return build_executor(settings, registry)
+    return build_executor(settings, registry, breakers)
 
 
 ExecutorDep = Annotated[ResilientExecutor, Depends(get_executor)]

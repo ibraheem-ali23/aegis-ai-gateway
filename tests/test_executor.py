@@ -16,7 +16,16 @@ from aegis_ai.providers import (
     ProviderUnavailableError,
     resolve_model,
 )
-from aegis_ai.resilience import DeadlineExceededError, ExecutionResult, build_executor
+from aegis_ai.resilience import (
+    CircuitBreakerOpenError,
+    CircuitBreakerRegistry,
+    CircuitSnapshot,
+    CircuitState,
+    DeadlineExceededError,
+    ExecutionResult,
+    build_circuit_breakers,
+    build_executor,
+)
 from aegis_ai.schemas import ChatCompletionRequest, ChatCompletionResponse
 
 DOWN = ProviderUnavailableError("down")
@@ -32,8 +41,10 @@ class ScriptedProvider(BaseLLMProvider):
         name: str,
         *outcomes: ProviderError | None,
         on_call: Callable[[], Any] = lambda: None,
+        is_local: bool = False,
     ) -> None:
         self.name = name
+        self.is_local = is_local
         self.outcomes = list(outcomes) or [OK]
         self.on_call = on_call
         self.models: list[str] = []
@@ -56,12 +67,50 @@ class ScriptedProvider(BaseLLMProvider):
 
 
 class HangingProvider(ScriptedProvider):
-    """Provider that never answers."""
+    """Provider that plays back outcomes, if any, and then never answers again."""
+
+    def __init__(self, name: str, *outcomes: ProviderError | None, **options: Any) -> None:
+        super().__init__(name, *outcomes, **options)
+        self.answers = len(outcomes)
 
     async def complete(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
+        if self.calls < self.answers:
+            return await super().complete(request)
         self.models.append(request.model or "")
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
+
+
+class GatedProvider(ScriptedProvider):
+    """Provider that answers once its gate is opened."""
+
+    def __init__(self, name: str, *outcomes: ProviderError | None) -> None:
+        super().__init__(name, *outcomes)
+        self.gate = asyncio.Event()
+
+    async def complete(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
+        await self.gate.wait()
+        return await super().complete(request)
+
+
+@pytest.fixture
+def breakers(fake_time: FakeTime) -> CircuitBreakerRegistry:
+    """Circuit breakers that a test shares between requests; two failures open a circuit."""
+    return build_circuit_breakers(
+        Settings(circuit_breaker_failure_threshold=2), clock=fake_time.clock
+    )
+
+
+def circuit(breakers: CircuitBreakerRegistry, name: str = "openai") -> CircuitSnapshot:
+    return breakers.get(name).snapshot()
+
+
+def open_circuit(breakers: CircuitBreakerRegistry, name: str, cooldown: float = 30.0) -> None:
+    breaker = breakers.get(name)
+    while breaker.accepts_calls():
+        permit = breaker.try_acquire()
+        assert permit is not None
+        permit.record_failure(cooldown)
 
 
 async def run(
@@ -69,6 +118,7 @@ async def run(
     *providers: BaseLLMProvider,
     pinned: str | None = None,
     model: str | None = "auto",
+    breakers: CircuitBreakerRegistry | None = None,
     **overrides: Any,
 ) -> ExecutionResult:
     """Execute one request; the first provider is the default one unless overridden."""
@@ -78,7 +128,13 @@ async def run(
     settings = Settings(
         **{"default_provider": providers[0].name, "retry_jitter": False, **overrides}
     )
-    executor = build_executor(settings, registry, sleep=fake_time.sleep, clock=fake_time.clock)
+    executor = build_executor(
+        settings,
+        registry,
+        breakers or build_circuit_breakers(settings, clock=fake_time.clock),
+        sleep=fake_time.sleep,
+        clock=fake_time.clock,
+    )
     request = ChatCompletionRequest.model_validate(
         {"model": model, "messages": [{"role": "user", "content": "Hello"}]}
     )
@@ -229,13 +285,16 @@ async def test_retry_after_beyond_the_deadline_moves_to_the_fallback(fake_time: 
     assert fake_time.sleeps == []
 
 
-async def test_retry_after_beyond_the_deadline_without_fallback(fake_time: FakeTime) -> None:
-    openai = ScriptedProvider("openai", ProviderUnavailableError("limited", retry_after=45.0))
+async def test_retry_after_beyond_the_deadline_without_fallback(
+    fake_time: FakeTime, breakers: CircuitBreakerRegistry
+) -> None:
+    openai = ScriptedProvider("openai", ProviderUnavailableError("limited", retry_after=20.0))
 
     with pytest.raises(ProviderTimeoutError, match="No time left to retry .*: limited"):
-        await run(fake_time, openai)
+        await run(fake_time, openai, breakers=breakers, request_total_deadline_seconds=20)
 
     assert openai.calls == 1
+    assert circuit(breakers).failure_count == 1
     assert fake_time.sleeps == []
 
 
@@ -425,3 +484,328 @@ async def test_each_provider_resolves_the_model(
 
     assert openai.models == [openai_model]
     assert gemini.models == [gemini_model]
+
+
+async def test_failed_request_counts_once_and_not_per_attempt(
+    fake_time: FakeTime, breakers: CircuitBreakerRegistry
+) -> None:
+    openai = ScriptedProvider("openai", DOWN)
+
+    with pytest.raises(ProviderUnavailableError):
+        await run(fake_time, openai, breakers=breakers)
+
+    assert openai.calls == 3
+    assert circuit(breakers).state is CircuitState.CLOSED
+    assert (circuit(breakers).failure_count, circuit(breakers).total_failures) == (1, 1)
+
+
+async def test_success_after_a_retry_is_not_a_failure(
+    fake_time: FakeTime, breakers: CircuitBreakerRegistry
+) -> None:
+    openai = ScriptedProvider("openai", DOWN, DOWN, DOWN, DOWN, OK)
+
+    with pytest.raises(ProviderUnavailableError):
+        await run(fake_time, openai, breakers=breakers)
+    await run(fake_time, openai, breakers=breakers)
+
+    assert circuit(breakers).failure_count == 0
+    assert (circuit(breakers).total_successes, circuit(breakers).total_failures) == (1, 1)
+
+
+@pytest.mark.parametrize("failure", [DOWN, SLOW])
+async def test_open_circuit_sends_requests_straight_to_the_fallback(
+    fake_time: FakeTime, breakers: CircuitBreakerRegistry, failure: ProviderError
+) -> None:
+    openai = ScriptedProvider("openai", failure)
+    gemini = ScriptedProvider("gemini")
+    for _ in range(2):
+        await run(fake_time, openai, gemini, breakers=breakers)
+    assert circuit(breakers).state is CircuitState.OPEN
+    calls, started = openai.calls, fake_time.now
+
+    result = await run(fake_time, openai, gemini, breakers=breakers, model="my-custom-model")
+
+    assert (result.provider_name, result.fallback_used, result.attempts) == ("gemini", True, 1)
+    assert openai.calls == calls
+    assert fake_time.now == started
+    assert circuit(breakers).total_short_circuits == 1
+    # A skipped primary is replaced like a failed one, including its custom model name.
+    assert gemini.models[-1] == "gemini-default"
+
+
+async def test_recovered_provider_is_used_again(
+    fake_time: FakeTime, breakers: CircuitBreakerRegistry
+) -> None:
+    openai = ScriptedProvider("openai")
+    gemini = ScriptedProvider("gemini")
+    open_circuit(breakers, "openai")
+
+    fake_time.advance(29.9)
+    assert (await run(fake_time, openai, gemini, breakers=breakers)).provider_name == "gemini"
+    fake_time.advance(0.1)
+    assert (await run(fake_time, openai, gemini, breakers=breakers)).provider_name == "openai"
+
+    assert circuit(breakers).state is CircuitState.CLOSED
+
+
+async def test_pinned_request_fails_fast_and_recovers_the_circuit(
+    fake_time: FakeTime, breakers: CircuitBreakerRegistry
+) -> None:
+    openai = ScriptedProvider("openai")
+    gemini = ScriptedProvider("gemini")
+    open_circuit(breakers, "openai")
+    fake_time.advance(12)
+
+    with pytest.raises(CircuitBreakerOpenError) as exc_info:
+        await run(fake_time, openai, gemini, pinned="openai", breakers=breakers)
+    assert (exc_info.value.provider_name, exc_info.value.retry_after) == ("openai", 18.0)
+    assert (openai.calls, gemini.calls) == (0, 0)
+    assert fake_time.sleeps == []
+
+    fake_time.advance(18)
+    result = await run(fake_time, openai, gemini, pinned="openai", breakers=breakers)
+    assert result.provider_name == "openai"
+    assert circuit(breakers).state is CircuitState.CLOSED
+
+
+async def test_only_one_request_probes_a_half_open_circuit(
+    fake_time: FakeTime, breakers: CircuitBreakerRegistry
+) -> None:
+    openai = GatedProvider("openai")
+    gemini = ScriptedProvider("gemini")
+    open_circuit(breakers, "openai")
+    fake_time.advance(30)
+    probe = asyncio.create_task(run(fake_time, openai, gemini, breakers=breakers))
+    await asyncio.sleep(0)
+    assert circuit(breakers).state is CircuitState.HALF_OPEN
+
+    other = await run(fake_time, openai, gemini, breakers=breakers)
+    with pytest.raises(CircuitBreakerOpenError) as exc_info:
+        await run(fake_time, openai, gemini, pinned="openai", breakers=breakers)
+    openai.gate.set()
+
+    assert (other.provider_name, other.fallback_used) == ("gemini", True)
+    assert exc_info.value.retry_after == 0.0
+    assert (await probe).provider_name == "openai"
+    assert openai.calls == 1
+    assert circuit(breakers).state is CircuitState.CLOSED
+
+
+async def test_cancelled_probe_frees_its_slot(
+    fake_time: FakeTime, breakers: CircuitBreakerRegistry
+) -> None:
+    open_circuit(breakers, "openai")
+    fake_time.advance(30)
+    probe = asyncio.create_task(run(fake_time, HangingProvider("openai"), breakers=breakers))
+    await asyncio.sleep(0)
+    assert breakers.get("openai").accepts_calls() is False
+
+    probe.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await probe
+
+    assert circuit(breakers).state is CircuitState.HALF_OPEN
+    assert circuit(breakers).total_failures == 2
+    await run(fake_time, ScriptedProvider("openai"), breakers=breakers)
+    assert circuit(breakers).state is CircuitState.CLOSED
+
+
+async def test_rejected_requests_never_open_the_circuit(
+    fake_time: FakeTime, breakers: CircuitBreakerRegistry
+) -> None:
+    openai = ScriptedProvider("openai", ProviderError("bad request"))
+
+    for _ in range(10):
+        with pytest.raises(ProviderError, match="bad request"):
+            await run(fake_time, openai, breakers=breakers)
+
+    assert openai.calls == 10
+    assert circuit(breakers).state is CircuitState.CLOSED
+    assert (circuit(breakers).failure_count, circuit(breakers).total_failures) == (0, 0)
+
+
+async def test_rejected_probe_frees_its_slot(
+    fake_time: FakeTime, breakers: CircuitBreakerRegistry
+) -> None:
+    openai = ScriptedProvider("openai", ProviderError("bad request"), OK)
+    open_circuit(breakers, "openai")
+    fake_time.advance(30)
+
+    with pytest.raises(ProviderError, match="bad request"):
+        await run(fake_time, openai, breakers=breakers)
+    assert circuit(breakers).state is CircuitState.HALF_OPEN
+
+    await run(fake_time, openai, breakers=breakers)
+    assert circuit(breakers).state is CircuitState.CLOSED
+
+
+async def test_long_retry_after_opens_the_circuit_without_waiting(
+    fake_time: FakeTime, breakers: CircuitBreakerRegistry
+) -> None:
+    limited = ProviderUnavailableError("limited", retry_after=40.0)
+    openai = ScriptedProvider("openai", limited)
+    gemini = ScriptedProvider("gemini")
+
+    # The delay would fit the deadline, but the provider must not be called again before it ends.
+    result = await run(
+        fake_time, openai, gemini, breakers=breakers, request_total_deadline_seconds=60
+    )
+
+    assert (result.provider_name, result.attempts) == ("gemini", 2)
+    assert fake_time.sleeps == []
+    assert circuit(breakers).state is CircuitState.OPEN
+    assert circuit(breakers).cooldown_remaining_seconds == 40.0
+
+
+async def test_long_retry_after_is_reported_by_a_pinned_request(
+    fake_time: FakeTime, breakers: CircuitBreakerRegistry
+) -> None:
+    limited = ProviderUnavailableError("limited", retry_after=9999.0)
+    openai = ScriptedProvider("openai", limited)
+
+    with pytest.raises(ProviderUnavailableError) as exc_info:
+        await run(fake_time, openai, pinned="openai", breakers=breakers)
+    assert exc_info.value is limited
+
+    with pytest.raises(CircuitBreakerOpenError) as blocked:
+        await run(fake_time, openai, pinned="openai", breakers=breakers)
+    assert blocked.value.retry_after == 300.0
+    assert openai.calls == 1
+
+
+async def test_fallback_cut_off_by_the_deadline_is_not_blamed(
+    fake_time: FakeTime, breakers: CircuitBreakerRegistry
+) -> None:
+    # The primary uses up the deadline except for a moment that is shorter than a provider timeout.
+    openai = ScriptedProvider("openai", SLOW, on_call=lambda: fake_time.advance(44.999))
+    gemini = HangingProvider("gemini")
+
+    with pytest.raises(DeadlineExceededError):
+        async with asyncio.timeout(1):
+            await run(fake_time, openai, gemini, breakers=breakers)
+
+    assert gemini.calls == 1
+    assert circuit(breakers, "openai").failure_count == 1
+    assert circuit(breakers, "gemini").total_failures == 0
+
+
+@pytest.mark.parametrize(("first", "failures"), [(SLOW, 1), (DOWN, 0)])
+async def test_retry_cut_off_by_the_deadline_is_blamed_after_a_timeout(
+    fake_time: FakeTime, breakers: CircuitBreakerRegistry, first: ProviderError, failures: int
+) -> None:
+    openai = HangingProvider("openai", first, on_call=lambda: fake_time.advance(44.999))
+
+    with pytest.raises(DeadlineExceededError):
+        async with asyncio.timeout(1):
+            await run(fake_time, openai, breakers=breakers, retry_base_delay_seconds=0)
+
+    assert openai.calls == 2
+    assert circuit(breakers).failure_count == failures
+
+
+async def test_provider_that_had_its_full_timeout_is_blamed(
+    fake_time: FakeTime, breakers: CircuitBreakerRegistry
+) -> None:
+    openai = HangingProvider("openai")
+
+    with pytest.raises(DeadlineExceededError):
+        async with asyncio.timeout(1):
+            await run(
+                fake_time,
+                openai,
+                breakers=breakers,
+                provider_timeout_seconds=1e-6,
+                request_total_deadline_seconds=1e-3,
+            )
+
+    assert circuit(breakers).failure_count == 1
+
+
+async def test_all_circuits_open(fake_time: FakeTime, breakers: CircuitBreakerRegistry) -> None:
+    providers = [ScriptedProvider(name) for name in ("openai", "gemini", "ollama")]
+    for name, cooldown in (("openai", 90.0), ("gemini", 40.0), ("ollama", 60.0)):
+        open_circuit(breakers, name, cooldown)
+    fake_time.advance(5)
+
+    with pytest.raises(CircuitBreakerOpenError) as exc_info:
+        await run(fake_time, *providers, breakers=breakers)
+
+    assert (exc_info.value.provider_name, exc_info.value.retry_after) == ("gemini", 35.0)
+    assert [provider.calls for provider in providers] == [0, 0, 0]
+    assert [circuit(breakers, p.name).total_short_circuits for p in providers] == [1, 1, 1]
+
+
+@pytest.mark.parametrize("blocked", ["openai", "gemini"])
+async def test_real_failure_is_reported_over_an_open_circuit(
+    fake_time: FakeTime, breakers: CircuitBreakerRegistry, blocked: str
+) -> None:
+    providers = [ScriptedProvider("openai", DOWN), ScriptedProvider("gemini", DOWN)]
+    open_circuit(breakers, blocked)
+
+    with pytest.raises(ProviderUnavailableError) as exc_info:
+        await run(fake_time, *providers, breakers=breakers)
+
+    assert exc_info.value is DOWN
+
+
+async def test_timeout_is_retried_when_the_other_circuits_are_open(
+    fake_time: FakeTime, breakers: CircuitBreakerRegistry
+) -> None:
+    openai = ScriptedProvider("openai", SLOW, OK)
+    gemini = ScriptedProvider("gemini")
+    open_circuit(breakers, "gemini")
+
+    result = await run(fake_time, openai, gemini, breakers=breakers)
+
+    assert (result.provider_name, openai.calls, gemini.calls) == ("openai", 2, 0)
+    assert circuit(breakers, "gemini").total_short_circuits == 0
+
+
+@pytest.mark.parametrize("failure", [DOWN, SLOW])
+async def test_local_outage_does_not_reach_cloud_providers(
+    fake_time: FakeTime, breakers: CircuitBreakerRegistry, failure: ProviderError
+) -> None:
+    ollama = ScriptedProvider("ollama", failure, is_local=True)
+    cloud = [ScriptedProvider("openai"), ScriptedProvider("gemini")]
+
+    for _ in range(2):
+        with pytest.raises(ProviderError) as exc_info:
+            await run(fake_time, ollama, *cloud, breakers=breakers)
+        assert exc_info.value is failure
+    # The open circuit must not open a way out either.
+    with pytest.raises(CircuitBreakerOpenError):
+        await run(fake_time, ollama, *cloud, breakers=breakers)
+
+    assert [provider.calls for provider in cloud] == [0, 0]
+
+
+async def test_local_outage_reaches_cloud_providers_when_allowed(fake_time: FakeTime) -> None:
+    ollama = ScriptedProvider("ollama", DOWN, is_local=True)
+    openai = ScriptedProvider("openai")
+
+    result = await run(fake_time, ollama, openai, allow_cloud_fallback_from_local=True)
+
+    assert (result.provider_name, result.fallback_used) == ("openai", True)
+
+
+async def test_local_outage_falls_back_to_other_local_providers(fake_time: FakeTime) -> None:
+    ollama = ScriptedProvider("ollama", DOWN, is_local=True)
+    openai = ScriptedProvider("openai")
+    vllm = ScriptedProvider("vllm", is_local=True)
+    mock = ScriptedProvider("mock", is_local=True)
+
+    result = await run(fake_time, ollama, openai, mock, vllm, fallback_providers="mock,openai,vllm")
+
+    assert result.provider_name == "vllm"
+    assert (openai.calls, mock.calls) == (0, 0)
+
+
+async def test_local_default_can_still_be_overridden_with_a_pinned_cloud_provider(
+    fake_time: FakeTime,
+) -> None:
+    ollama = ScriptedProvider("ollama", is_local=True)
+    openai = ScriptedProvider("openai")
+
+    result = await run(fake_time, ollama, openai, pinned="openai")
+
+    assert result.provider_name == "openai"

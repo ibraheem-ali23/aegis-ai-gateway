@@ -59,6 +59,10 @@ def test_circuit_breaker_defaults() -> None:
     assert settings.circuit_breaker_success_threshold == 1
 
 
+def test_local_prompts_stay_local_by_default() -> None:
+    assert Settings().allow_cloud_fallback_from_local is False
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [

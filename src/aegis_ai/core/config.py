@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     # Covers every attempt, wait, and fallback of a request.
     request_total_deadline_seconds: float = Field(default=45.0, gt=0)
     fallback_providers: str = "openai,gemini,ollama"
+    # Off by default, so that an outage of a local provider does not send prompts to a vendor.
+    allow_cloud_fallback_from_local: bool = False
 
     # Consecutive failed requests, not attempts, that open the circuit of a provider.
     circuit_breaker_failure_threshold: int = Field(default=5, ge=1)

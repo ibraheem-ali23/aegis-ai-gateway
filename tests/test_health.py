@@ -5,18 +5,18 @@ from fastapi.testclient import TestClient
 
 from aegis_ai import __version__
 from aegis_ai.core.config import Settings, get_settings
-from aegis_ai.main import app
+from aegis_ai.main import create_app
 
 
 @pytest.fixture
 def client() -> Iterator[TestClient]:
     # Fixed settings keep the assertions independent of the local environment and .env file.
+    app = create_app()
     app.dependency_overrides[get_settings] = lambda: Settings(
         app_name="aegis-test", app_env="testing"
     )
     with TestClient(app) as test_client:
         yield test_client
-    app.dependency_overrides.clear()
 
 
 def test_health_returns_exact_payload(client: TestClient) -> None:

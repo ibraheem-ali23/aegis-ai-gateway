@@ -1,6 +1,54 @@
-import pytest
+from collections.abc import Callable
+from typing import Any
 
-from aegis_ai.core.config import Settings
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from aegis_ai.api.routes import get_executor
+from aegis_ai.core.config import Settings, get_settings
+from aegis_ai.main import create_app
+from aegis_ai.providers import build_provider_registry
+from aegis_ai.resilience import build_circuit_breakers, build_executor
+
+OPENAI_OK = httpx.Response(
+    200, json={"choices": [{"message": {"content": "From openai"}, "finish_reason": "stop"}]}
+)
+GEMINI_OK = httpx.Response(
+    200, json={"candidates": [{"content": {"parts": [{"text": "From gemini"}]}}]}
+)
+OLLAMA_OK = httpx.Response(200, json={"message": {"content": "From ollama"}})
+UNAVAILABLE = httpx.Response(503, json={"error": "private upstream detail"})
+
+Outcome = httpx.Response | Exception
+
+
+class Upstreams:
+    """Fake vendor APIs, addressed by host, that play back outcomes; the last one repeats."""
+
+    def __init__(self) -> None:
+        self.outcomes: dict[str, list[Outcome]] = {
+            "openai": [OPENAI_OK],
+            "gemini": [GEMINI_OK],
+            "ollama": [OLLAMA_OK],
+        }
+        self.requests: list[tuple[str, httpx.Request]] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        vendor = request.url.host.removesuffix(".test")
+        outcomes = self.outcomes[vendor]
+        outcome = outcomes[min(self.calls.count(vendor), len(outcomes) - 1)]
+        self.requests.append((vendor, request))
+        if isinstance(outcome, Exception):
+            raise outcome
+        return httpx.Response(outcome.status_code, headers=outcome.headers, content=outcome.content)
+
+    @property
+    def calls(self) -> list[str]:
+        return [vendor for vendor, _ in self.requests]
+
+
+GatewayFactory = Callable[..., TestClient]
 
 
 class FakeTime:
@@ -32,3 +80,47 @@ def isolated_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(Settings.model_config, "env_file", None)
     for field in Settings.model_fields:
         monkeypatch.delenv(field.upper(), raising=False)
+    get_settings.cache_clear()
+
+
+@pytest.fixture
+def upstreams(monkeypatch: pytest.MonkeyPatch) -> Upstreams:
+    upstreams = Upstreams()
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **_: real_client(transport=httpx.MockTransport(upstreams))
+    )
+    return upstreams
+
+
+@pytest.fixture
+def start_gateway(upstreams: Upstreams, fake_time: FakeTime) -> GatewayFactory:
+    """Start gateways with every provider enabled and openai as the default."""
+
+    def start(**overrides: Any) -> TestClient:
+        settings = Settings(
+            **{
+                "default_provider": "openai",
+                "openai_api_key": "openai-test-key",
+                "openai_base_url": "https://openai.test/v1",
+                "gemini_api_key": "gemini-test-key",
+                "gemini_base_url": "https://gemini.test",
+                "ollama_base_url": "http://ollama.test",
+                "retry_jitter": False,
+                **overrides,
+            }
+        )
+        app = create_app()
+        app.state.provider_registry = build_provider_registry(settings)
+        app.state.circuit_breakers = build_circuit_breakers(settings, clock=fake_time.clock)
+        app.dependency_overrides[get_settings] = lambda: settings
+        app.dependency_overrides[get_executor] = lambda: build_executor(
+            settings,
+            app.state.provider_registry,
+            app.state.circuit_breakers,
+            sleep=fake_time.sleep,
+            clock=fake_time.clock,
+        )
+        return TestClient(app)
+
+    return start
