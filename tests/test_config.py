@@ -49,6 +49,16 @@ def test_resilience_defaults() -> None:
     assert settings.fallback_provider_names == ["openai", "gemini", "ollama"]
 
 
+def test_circuit_breaker_defaults() -> None:
+    settings = Settings()
+
+    assert settings.circuit_breaker_failure_threshold == 5
+    assert settings.circuit_breaker_recovery_timeout_seconds == 30.0
+    assert settings.circuit_breaker_max_cooldown_seconds == 300.0
+    assert settings.circuit_breaker_half_open_max_calls == 1
+    assert settings.circuit_breaker_success_threshold == 1
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -57,11 +67,29 @@ def test_resilience_defaults() -> None:
         ("retry_base_delay_seconds", -0.1),
         ("retry_max_delay_seconds", -0.1),
         ("request_total_deadline_seconds", 0),
+        ("circuit_breaker_failure_threshold", 0),
+        ("circuit_breaker_recovery_timeout_seconds", 0),
+        ("circuit_breaker_max_cooldown_seconds", 29.9),
+        ("circuit_breaker_half_open_max_calls", 0),
+        ("circuit_breaker_success_threshold", 0),
     ],
 )
 def test_out_of_range_values_are_rejected(field: str, value: float) -> None:
     with pytest.raises(ValidationError):
         Settings(**{field: value})
+
+
+def test_maximum_cooldown_covers_the_recovery_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-test-key")
+    monkeypatch.setenv("CIRCUIT_BREAKER_RECOVERY_TIMEOUT_SECONDS", "600")
+
+    # The default maximum is too low for this recovery timeout.
+    with pytest.raises(ValidationError, match="must not be lower than") as exc_info:
+        Settings()
+    assert "test-key" not in str(exc_info.value)
+
+    monkeypatch.setenv("CIRCUIT_BREAKER_MAX_COOLDOWN_SECONDS", "600")
+    assert Settings().circuit_breaker_max_cooldown_seconds == 600.0
 
 
 @pytest.mark.parametrize(

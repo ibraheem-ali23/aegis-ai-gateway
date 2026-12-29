@@ -82,6 +82,11 @@ to override the defaults.
 | `RETRY_JITTER` | `true` | Randomize each wait between zero and its computed value |
 | `REQUEST_TOTAL_DEADLINE_SECONDS` | `45.0` | Time limit for a request, including all retries and fallbacks |
 | `FALLBACK_PROVIDERS` | `openai,gemini,ollama` | Providers tried in order when the default one fails; `none` disables fallback |
+| `CIRCUIT_BREAKER_FAILURE_THRESHOLD` | `5` | Failed requests in a row after which a provider is paused |
+| `CIRCUIT_BREAKER_RECOVERY_TIMEOUT_SECONDS` | `30.0` | Length of that pause |
+| `CIRCUIT_BREAKER_MAX_COOLDOWN_SECONDS` | `300.0` | Upper limit when the provider asks for a longer pause with `Retry-After`; not lower than the recovery timeout |
+| `CIRCUIT_BREAKER_HALF_OPEN_MAX_CALLS` | `1` | Test requests allowed at the same time after the pause |
+| `CIRCUIT_BREAKER_SUCCESS_THRESHOLD` | `1` | Test requests that must succeed in a row before the provider is used normally again |
 | `OPENAI_API_KEY` | | Enables `openai` |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Any server with an OpenAI-compatible API |
 | `OPENAI_DEFAULT_MODEL` | `gpt-4o-mini` | |

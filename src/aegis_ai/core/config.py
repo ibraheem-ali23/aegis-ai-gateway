@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -28,6 +28,14 @@ class Settings(BaseSettings):
     request_total_deadline_seconds: float = Field(default=45.0, gt=0)
     fallback_providers: str = "openai,gemini,ollama"
 
+    # Consecutive failed requests, not attempts, that open the circuit of a provider.
+    circuit_breaker_failure_threshold: int = Field(default=5, ge=1)
+    circuit_breaker_recovery_timeout_seconds: float = Field(default=30.0, gt=0)
+    # Limits the cooldown when a provider asks for a longer one with Retry-After.
+    circuit_breaker_max_cooldown_seconds: float = 300.0
+    circuit_breaker_half_open_max_calls: int = Field(default=1, ge=1)
+    circuit_breaker_success_threshold: int = Field(default=1, ge=1)
+
     # API keys are left out of repr so they cannot leak through logs or tracebacks.
     openai_api_key: str | None = Field(default=None, repr=False)
     openai_base_url: str = "https://api.openai.com/v1"
@@ -39,6 +47,15 @@ class Settings(BaseSettings):
 
     ollama_base_url: str | None = None
     ollama_default_model: str = "llama3.2"
+
+    # A model validator would put all settings, including the API keys, into its error message.
+    @field_validator("circuit_breaker_max_cooldown_seconds")
+    @classmethod
+    def _cover_recovery_timeout(cls, value: float, info: ValidationInfo) -> float:
+        recovery_timeout = info.data.get("circuit_breaker_recovery_timeout_seconds")
+        if recovery_timeout is not None and value < recovery_timeout:
+            raise ValueError("must not be lower than CIRCUIT_BREAKER_RECOVERY_TIMEOUT_SECONDS")
+        return value
 
     @property
     def fallback_provider_names(self) -> list[str]:
