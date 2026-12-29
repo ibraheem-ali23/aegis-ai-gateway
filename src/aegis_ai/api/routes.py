@@ -1,8 +1,10 @@
+import math
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from pydantic import BaseModel
 
+from aegis_ai.api.provider_health import ProvidersHealthResponse, report_provider_health
 from aegis_ai.core.config import Settings, get_settings
 from aegis_ai.providers import (
     ProviderError,
@@ -10,7 +12,12 @@ from aegis_ai.providers import (
     ProviderRegistry,
     ProviderTimeoutError,
 )
-from aegis_ai.resilience import CircuitBreakerRegistry, ResilientExecutor, build_executor
+from aegis_ai.resilience import (
+    CircuitBreakerOpenError,
+    CircuitBreakerRegistry,
+    ResilientExecutor,
+    build_executor,
+)
 from aegis_ai.schemas import ChatCompletionRequest, ChatCompletionResponse
 
 PROVIDER_HEADER = "X-Aegis-Provider"
@@ -50,14 +57,18 @@ ExecutorDep = Annotated[ResilientExecutor, Depends(get_executor)]
 
 
 def _to_http_exception(error: ProviderError) -> HTTPException:
+    headers = None
     if isinstance(error, ProviderNotFoundError):
         status_code = status.HTTP_404_NOT_FOUND
     elif isinstance(error, ProviderTimeoutError):
         status_code = status.HTTP_504_GATEWAY_TIMEOUT
+    elif isinstance(error, CircuitBreakerOpenError):
+        status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        headers = {"Retry-After": str(max(1, math.ceil(error.retry_after)))}
     else:
         status_code = status.HTTP_502_BAD_GATEWAY
     # Without a message, the detail falls back to the standard phrase for the status code.
-    return HTTPException(status_code=status_code, detail=str(error) or None)
+    return HTTPException(status_code=status_code, detail=str(error) or None, headers=headers)
 
 
 @router.post("/chat/completions", response_model_exclude_none=True)
@@ -97,3 +108,16 @@ def list_providers(settings: SettingsDep, registry: RegistryDep) -> ProvidersRes
         default_provider=settings.default_provider,
         providers=registry.list_names(),
     )
+
+
+# Unset fields are left out, so the probe results only appear when they were requested.
+@router.get("/providers/health", response_model_exclude_unset=True)
+async def get_provider_health(
+    settings: SettingsDep, registry: RegistryDep, breakers: BreakersDep, probe: bool = False
+) -> ProvidersHealthResponse:
+    """Report the circuit state of every provider.
+
+    By default this does not contact the providers. With probe=true, each one is called to check
+    whether it responds right now.
+    """
+    return await report_provider_health(settings, registry, breakers, probe=probe)

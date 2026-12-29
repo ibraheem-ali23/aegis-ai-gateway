@@ -115,6 +115,7 @@ The health check is at <http://127.0.0.1:8000/health> and the interactive API do
 | --- | --- |
 | `POST /v1/chat/completions` | OpenAI-compatible chat completion |
 | `GET /v1/providers` | Registered providers and the default one |
+| `GET /v1/providers/health` | Circuit state of each provider; `?probe=true` also calls the providers |
 | `GET /health` | Service status and version |
 
 ```bash
@@ -209,8 +210,46 @@ hanging provider never opens its circuit.
 
 Circuits are kept in memory, so every server process has its own.
 
-Failed requests return 404 (provider not registered), 502 (provider error), or 504 (provider timeout or
-deadline exceeded).
+### Provider health
+
+`GET /v1/providers/health` reports the circuit of each provider without calling any of them:
+
+```json
+{
+  "status": "degraded",
+  "default_provider": "openai",
+  "providers": [
+    {
+      "name": "openai",
+      "is_local": false,
+      "is_default": true,
+      "healthy": false,
+      "circuit_state": "open",
+      "failure_count": 5,
+      "cooldown_remaining_seconds": 21.4,
+      "last_failure_at": "2026-12-28T10:15:30.123456Z",
+      "total_successes": 40,
+      "total_failures": 5,
+      "total_short_circuits": 3
+    }
+  ]
+}
+```
+
+`status` is `healthy` if every circuit is closed, `unhealthy` if every circuit is open, and `degraded`
+in between. `mock` is listed but only affects the status when no other provider is enabled.
+
+With `?probe=true`, every provider is also called once, and `probe_ok` and `probe_latency_ms` are added
+to its entry. Probes take at most 5 seconds and never change a circuit.
+
+### Errors
+
+| Status | Meaning |
+| --- | --- |
+| 404 | The selected provider is not registered |
+| 502 | The provider failed or rejected the request |
+| 503 | All usable circuits are open; `Retry-After` says when to try again |
+| 504 | The provider timed out or the request deadline passed |
 
 ## Tests
 

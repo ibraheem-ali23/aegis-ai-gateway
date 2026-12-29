@@ -211,3 +211,51 @@ def test_local_outage_stays_local_unless_cloud_fallback_is_allowed(
 
     allowed = ask(start_gateway(default_provider="ollama", allow_cloud_fallback_from_local=True))
     assert_served_by(allowed, "openai", fallback=True)
+
+
+def test_open_circuit_returns_service_unavailable(
+    start_gateway: GatewayFactory, upstreams: Upstreams, fake_time: FakeTime
+) -> None:
+    upstreams.outcomes["openai"] = [UNAVAILABLE]
+    client = start_gateway(circuit_breaker_failure_threshold=1, retry_max_attempts=1)
+    assert ask(client, "openai").status_code == 502
+
+    fake_time.advance(9.5)
+    response = ask(client, "openai")
+
+    assert response.status_code == 503
+    # 20.5 seconds are left, and rounding down would send the client back too early.
+    assert response.headers["Retry-After"] == "21"
+    assert response.json() == {"detail": "openai is temporarily disabled by its circuit breaker"}
+    assert "X-Aegis-Provider" not in response.headers
+    assert upstreams.calls == ["openai"]
+
+
+def test_retry_after_of_an_open_circuit_is_at_least_one_second(
+    start_gateway: GatewayFactory, fake_time: FakeTime
+) -> None:
+    client = start_gateway(circuit_breaker_failure_threshold=1)
+    breaker = client.app.state.circuit_breakers.get("openai")
+    breaker.try_acquire().record_failure()
+    fake_time.advance(30)
+    # The only probe slot is taken, so there is no cooldown left to report.
+    assert breaker.try_acquire() is not None
+
+    response = ask(client, "openai")
+
+    assert (response.status_code, response.headers["Retry-After"]) == (503, "1")
+
+
+def test_total_outage_reports_the_shortest_cooldown(
+    start_gateway: GatewayFactory, upstreams: Upstreams
+) -> None:
+    for vendor, seconds in (("openai", "90"), ("gemini", "45"), ("ollama", "60")):
+        upstreams.outcomes[vendor] = [httpx.Response(429, headers={"Retry-After": seconds})]
+    client = start_gateway()
+
+    first, second = ask(client), ask(client)
+
+    assert first.status_code == 502
+    assert "Retry-After" not in first.headers
+    assert (second.status_code, second.headers["Retry-After"]) == (503, "45")
+    assert upstreams.calls == ["openai", "gemini", "ollama"]
