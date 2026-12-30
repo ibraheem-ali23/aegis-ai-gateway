@@ -130,13 +130,6 @@ def test_chat_completion_rejects_invalid_request(
     assert [error["loc"] for error in response.json()["detail"]] == [["body", *location]]
 
 
-def test_chat_completion_streaming_is_not_implemented(client: TestClient) -> None:
-    response = client.post(CHAT_URL, json={"messages": MESSAGES, "stream": True})
-
-    assert response.status_code == 501
-    assert response.json() == {"detail": "Streaming is not yet implemented"}
-
-
 @pytest.mark.parametrize(
     ("error", "status_code", "detail"),
     [

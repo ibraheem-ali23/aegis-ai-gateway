@@ -31,7 +31,7 @@ class Settings(BaseSettings):
     retry_base_delay_seconds: float = Field(default=0.5, ge=0)
     retry_max_delay_seconds: float = Field(default=8.0, ge=0)
     retry_jitter: bool = True
-    # Covers every attempt, wait, and fallback of a request.
+    # Covers every attempt, wait, and fallback of a request, but only the start of a streamed reply.
     request_total_deadline_seconds: float = Field(default=45.0, gt=0)
     fallback_providers: str = "openai,gemini,ollama"
     # Off by default, so that an outage of a local provider does not send prompts to a vendor.

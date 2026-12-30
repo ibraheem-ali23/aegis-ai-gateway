@@ -2,9 +2,11 @@ import math
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from aegis_ai.api.provider_health import ProvidersHealthResponse, report_provider_health
+from aegis_ai.api.streaming import ChatStreamResponse
 from aegis_ai.core.config import Settings, get_settings
 from aegis_ai.providers import (
     GatewayOverloadedError,
@@ -16,7 +18,9 @@ from aegis_ai.providers import (
 from aegis_ai.resilience import (
     CircuitBreakerOpenError,
     CircuitBreakerRegistry,
+    ExecutionResult,
     ResilientExecutor,
+    StreamExecutionResult,
     build_executor,
 )
 from aegis_ai.schemas import ChatCompletionRequest, ChatCompletionResponse
@@ -72,33 +76,47 @@ def _to_http_exception(error: ProviderError | GatewayOverloadedError) -> HTTPExc
     return HTTPException(status_code=status_code, detail=str(error) or None, headers=headers)
 
 
-@router.post("/chat/completions", response_model_exclude_none=True)
+def _routing_headers(result: ExecutionResult | StreamExecutionResult) -> dict[str, str]:
+    return {
+        PROVIDER_HEADER: result.provider_name,
+        FALLBACK_HEADER: "true" if result.fallback_used else "false",
+    }
+
+
+@router.post(
+    "/chat/completions",
+    response_model=ChatCompletionResponse,
+    response_model_exclude_none=True,
+    responses={
+        200: {
+            "description": "The completion, or its chunks as server-sent events",
+            "content": {"text/event-stream": {}},
+        }
+    },
+)
 async def create_chat_completion(
     request: ChatCompletionRequest,
     response: Response,
     settings: SettingsDep,
     executor: ExecutorDep,
     provider_name: Annotated[str | None, Header(alias=PROVIDER_HEADER)] = None,
-) -> ChatCompletionResponse:
-    """Serve an OpenAI-compatible chat completion.
+) -> ChatCompletionResponse | StreamingResponse:
+    """Serve an OpenAI-compatible chat completion, as a stream if the request asks for one.
 
     The X-Aegis-Provider request header pins the request to a registered provider. Without it, the
     default provider serves the request and the fallback providers take over if it fails.
     """
-    if request.stream:
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail="Streaming is not yet implemented",
-        )
-
     resolved = request.model_copy(update={"model": request.model or settings.default_model})
     try:
+        if resolved.stream:
+            # This waits for the first chunk, so that earlier errors still get their HTTP status.
+            streamed = await executor.execute_stream(resolved, provider_name)
+            return ChatStreamResponse(streamed.stream, _routing_headers(streamed))
         result = await executor.execute(resolved, provider_name)
     except (ProviderError, GatewayOverloadedError) as error:
         raise _to_http_exception(error) from error
 
-    response.headers[PROVIDER_HEADER] = result.provider_name
-    response.headers[FALLBACK_HEADER] = "true" if result.fallback_used else "false"
+    response.headers.update(_routing_headers(result))
     return result.response
 
 

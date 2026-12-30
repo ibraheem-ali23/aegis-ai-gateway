@@ -349,3 +349,28 @@ def test_registry_applies_the_settings() -> None:
         success_threshold=6,
     )
     assert build_circuit_breakers(Settings()).get("openai").policy == CircuitBreakerPolicy()
+
+
+def test_handed_over_permit_outlives_its_context(fake_time: FakeTime) -> None:
+    breaker = CircuitBreaker("openai", CircuitBreakerPolicy(failure_threshold=1), fake_time.clock)
+    breaker.try_acquire().record_failure()
+    fake_time.advance(30)
+
+    with breaker.try_acquire() as permit:
+        successor = permit.hand_over()
+    permit.record_failure()
+
+    assert breaker.snapshot().state is CircuitState.HALF_OPEN
+    assert breaker.accepts_calls() is False
+    successor.record_success()
+    assert breaker.snapshot().state is CircuitState.CLOSED
+
+
+def test_settled_permit_has_nothing_to_hand_over(fake_time: FakeTime) -> None:
+    breaker = CircuitBreaker("openai", CircuitBreakerPolicy(), fake_time.clock)
+    permit = breaker.try_acquire()
+    permit.record_success()
+
+    permit.hand_over().record_failure()
+
+    assert (breaker.snapshot().total_successes, breaker.snapshot().total_failures) == (1, 0)

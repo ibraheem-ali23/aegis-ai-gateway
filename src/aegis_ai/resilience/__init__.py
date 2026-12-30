@@ -8,8 +8,14 @@ from aegis_ai.resilience.circuit_breaker import (
     CircuitState,
     build_circuit_breakers,
 )
-from aegis_ai.resilience.executor import ExecutionResult, ResilientExecutor, build_executor
+from aegis_ai.resilience.executor import (
+    ExecutionResult,
+    ResilientExecutor,
+    StreamExecutionResult,
+    build_executor,
+)
 from aegis_ai.resilience.retry import Deadline, DeadlineExceededError, RetryPolicy
+from aegis_ai.resilience.stream import CommittedStream
 
 __all__ = [
     "CircuitBreaker",
@@ -19,11 +25,13 @@ __all__ = [
     "CircuitPermit",
     "CircuitSnapshot",
     "CircuitState",
+    "CommittedStream",
     "Deadline",
     "DeadlineExceededError",
     "ExecutionResult",
     "ResilientExecutor",
     "RetryPolicy",
+    "StreamExecutionResult",
     "build_circuit_breakers",
     "build_executor",
 ]

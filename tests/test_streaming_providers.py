@@ -446,7 +446,8 @@ async def test_openai_compatible_servers_may_leave_out_fields() -> None:
     assert len({(chunk.id, chunk.created) for chunk in chunks}) == 1
     assert chunks[0].id.startswith("chatcmpl-")
     assert chunks[0].model == "gpt-4o-mini"
-    # The client did not ask for the usage.
+    # Clients read the first choice of every chunk, unless they asked for the usage.
+    assert all(chunk.choices for chunk in chunks)
     assert all(chunk.usage is None for chunk in chunks)
 
 

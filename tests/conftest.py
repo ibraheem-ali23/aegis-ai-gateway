@@ -11,7 +11,14 @@ from fastapi.testclient import TestClient
 from aegis_ai import main
 from aegis_ai.api.routes import get_executor
 from aegis_ai.core.config import Settings, get_settings
-from aegis_ai.resilience import build_circuit_breakers, build_executor
+from aegis_ai.providers import BaseLLMProvider, ProviderRegistry
+from aegis_ai.resilience import (
+    CircuitBreakerRegistry,
+    CircuitSnapshot,
+    ResilientExecutor,
+    build_circuit_breakers,
+    build_executor,
+)
 
 OPENAI_OK = httpx.Response(
     200, json={"choices": [{"message": {"content": "From openai"}, "finish_reason": "stop"}]}
@@ -21,8 +28,6 @@ GEMINI_OK = httpx.Response(
 )
 OLLAMA_OK = httpx.Response(200, json={"message": {"content": "From ollama"}})
 UNAVAILABLE = httpx.Response(503, json={"error": "private upstream detail"})
-
-Outcome = httpx.Response | Exception
 
 
 class STALL:
@@ -63,6 +68,9 @@ def ndjson(*events: Any) -> bytes:
     return b"".join(json.dumps(event).encode() + b"\n" for event in events)
 
 
+Outcome = httpx.Response | FakeBody | Exception
+
+
 class Upstreams:
     """Fake vendor APIs, addressed by host, that play back outcomes; the last one repeats."""
 
@@ -74,6 +82,7 @@ class Upstreams:
         }
         self.requests: list[tuple[str, httpx.Request]] = []
         self.clients: list[httpx.AsyncClient] = []
+        self.bodies: list[FakeBody] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         vendor = request.url.host.removesuffix(".test")
@@ -82,6 +91,9 @@ class Upstreams:
         self.requests.append((vendor, request))
         if isinstance(outcome, Exception):
             raise outcome
+        if isinstance(outcome, FakeBody):
+            self.bodies.append(FakeBody(*outcome.parts))
+            return httpx.Response(200, stream=self.bodies[-1])
         return httpx.Response(outcome.status_code, headers=outcome.headers, content=outcome.content)
 
     @property
@@ -113,6 +125,48 @@ class FakeTime:
 @pytest.fixture
 def fake_time() -> FakeTime:
     return FakeTime()
+
+
+def new_executor(
+    fake_time: FakeTime,
+    *providers: BaseLLMProvider,
+    breakers: CircuitBreakerRegistry | None = None,
+    **overrides: Any,
+) -> ResilientExecutor:
+    """Create an executor; the first provider is the default one unless overridden."""
+    registry = ProviderRegistry()
+    for provider in providers:
+        registry.register(provider)
+    settings = Settings(
+        **{"default_provider": providers[0].name, "retry_jitter": False, **overrides}
+    )
+    return build_executor(
+        settings,
+        registry,
+        breakers or build_circuit_breakers(settings, clock=fake_time.clock),
+        sleep=fake_time.sleep,
+        clock=fake_time.clock,
+    )
+
+
+@pytest.fixture
+def breakers(fake_time: FakeTime) -> CircuitBreakerRegistry:
+    """Circuit breakers that a test shares between requests; two failures open a circuit."""
+    return build_circuit_breakers(
+        Settings(circuit_breaker_failure_threshold=2), clock=fake_time.clock
+    )
+
+
+def circuit(breakers: CircuitBreakerRegistry, name: str = "openai") -> CircuitSnapshot:
+    return breakers.get(name).snapshot()
+
+
+def open_circuit(breakers: CircuitBreakerRegistry, name: str, cooldown: float = 30.0) -> None:
+    breaker = breakers.get(name)
+    while breaker.accepts_calls():
+        permit = breaker.try_acquire()
+        assert permit is not None
+        permit.record_failure(cooldown)
 
 
 @pytest.fixture(autouse=True)

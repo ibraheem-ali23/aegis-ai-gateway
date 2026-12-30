@@ -28,7 +28,7 @@ client <── telemetry <── output guardrails <── retry, fallback, circ
 | Retry and fallback | Exponential backoff, an ordered chain of providers, and a deadline for the whole request | Available |
 | Circuit breaker | Stop calling a provider that keeps failing until it recovers | Available |
 | Privacy default | No prompt or response text in logs (`LOG_PROMPTS=false`) | Available |
-| Streaming | Server-sent events for `"stream": true` | Planned |
+| Streaming | Server-sent events for `"stream": true`, with fallback until the first chunk | Available |
 | Cost-aware and shadow routing | Send each request to the cheapest suitable model, and compare models on mirrored traffic | Planned |
 | Semantic cache | Reuse responses for equivalent prompts, isolated per tenant | Planned |
 | Reversible PII vault and sovereign routing | Replace PII with placeholders and restore it in the reply, or keep sensitive requests on local models | Planned |
@@ -84,7 +84,7 @@ to override the defaults.
 | `RETRY_BASE_DELAY_SECONDS` | `0.5` | Wait after the first failure; doubles with each further one |
 | `RETRY_MAX_DELAY_SECONDS` | `8.0` | Upper limit for that wait |
 | `RETRY_JITTER` | `true` | Randomize each wait between zero and its computed value |
-| `REQUEST_TOTAL_DEADLINE_SECONDS` | `45.0` | Time limit for a request, including all retries and fallbacks |
+| `REQUEST_TOTAL_DEADLINE_SECONDS` | `45.0` | Time limit for a request, including all retries and fallbacks; for a stream, until its first chunk |
 | `FALLBACK_PROVIDERS` | `openai,gemini,ollama` | Providers tried in order when the default one fails; `none` disables fallback |
 | `ALLOW_CLOUD_FALLBACK_FROM_LOCAL` | `false` | Let cloud providers take over when the default provider is local |
 | `CIRCUIT_BREAKER_FAILURE_THRESHOLD` | `5` | Failed requests in a row after which a provider is paused |
@@ -117,7 +117,7 @@ The health check is at <http://127.0.0.1:8000/health> and the interactive API do
 
 | Endpoint | Description |
 | --- | --- |
-| `POST /v1/chat/completions` | OpenAI-compatible chat completion |
+| `POST /v1/chat/completions` | OpenAI-compatible chat completion, optionally streamed |
 | `GET /v1/providers` | Registered providers and the default one |
 | `GET /v1/providers/health` | Circuit state of each provider; `?probe=true` also calls the providers |
 | `GET /health` | Service status and version |
@@ -172,7 +172,32 @@ These response headers describe how a completion was served:
 and `flagship`. A model of another vendor is translated to the closest equivalent, so the same request
 works with every provider. The `model` field of the response names the model that answered.
 
-Requests with `"stream": true` return 501 until streaming is implemented.
+### Streaming
+
+With `"stream": true`, the reply arrives as server-sent events in the OpenAI format, whichever provider
+serves it:
+
+```python
+stream = client.chat.completions.create(
+    model="auto",
+    messages=[{"role": "user", "content": "Hello"}],
+    stream=True,
+)
+for chunk in stream:
+    if chunk.choices:
+        print(chunk.choices[0].delta.content or "", end="")
+```
+
+`"stream_options": {"include_usage": true}` adds a last chunk with the token counts and no choices.
+
+- **Until the first chunk,** retries, fallback, circuits, and the request deadline work as for any other
+  request. Errors have their normal HTTP status, and the response headers name the provider.
+- **After the first chunk,** the provider can no longer be replaced. A stream may take longer than the
+  request deadline, as long as no pause exceeds `STREAM_CHUNK_TIMEOUT_SECONDS`.
+- **If the reply breaks off,** the last event is `{"error": {"message": ..., "type": "server_error",
+  "code": ...}}`, and `data: [DONE]` is not sent. The code is `provider_timeout`,
+  `provider_unavailable`, or `provider_error`. OpenAI SDKs raise an error in this case.
+- **If the client disconnects,** the call to the provider is cancelled.
 
 ### Retries and fallback
 
@@ -185,7 +210,8 @@ Requests with `"stream": true` return 501 until streaming is implemented.
 - A request pinned with `X-Aegis-Provider` is retried but never sent to another provider.
 - Other errors, such as a rejected API key or an invalid request, are returned immediately.
 - If all `HTTP_MAX_CONNECTIONS` are in use, the request fails with 503 after `HTTP_POOL_TIMEOUT_SECONDS`.
-  No provider is at fault, so there is no retry or fallback and no circuit is affected.
+  No provider is at fault, so there is no retry or fallback and no circuit is affected. Each stream
+  occupies a connection until it ends.
 - `REQUEST_TOTAL_DEADLINE_SECONDS` limits the whole request. After a provider hangs for
   `PROVIDER_TIMEOUT_SECONDS`, the fallbacks share the time that is left; lower that timeout to give
   them more.
@@ -208,6 +234,10 @@ Each provider has a circuit that decides whether it is called at all:
 - **Half-open:** after the pause, up to `CIRCUIT_BREAKER_HALF_OPEN_MAX_CALLS` requests at a time test
   the provider. `CIRCUIT_BREAKER_SUCCESS_THRESHOLD` successes in a row close the circuit, and a failure
   opens it again.
+
+A stream counts as a success when it is complete, and as a failure when it breaks off. If the client
+disconnects first, it does not count. A stream that tests a half-open circuit decides it at its end, so
+other requests keep using the fallbacks until then.
 
 A request counts as one failure after its last attempt on the provider. Rejected requests (HTTP 4xx
 other than 429) do not count, and neither do calls that `REQUEST_TOTAL_DEADLINE_SECONDS` cut off before
@@ -256,6 +286,8 @@ to its entry. Probes take at most 5 seconds and never change a circuit.
 | 502 | The provider failed or rejected the request |
 | 503 | All usable circuits are open, or the gateway has no free connection; `Retry-After` says when to try again |
 | 504 | The provider timed out or the request deadline passed |
+
+A stream that has already started reports errors [as an event](#streaming) instead.
 
 ## Tests
 

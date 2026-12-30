@@ -96,6 +96,13 @@ class CircuitPermit:
         if self._settle():
             self._breaker._on_release(self._generation)
 
+    def hand_over(self) -> "CircuitPermit":
+        """Return a permit that replaces this one, for a call that outlives the context."""
+        successor = CircuitPermit(self._breaker, self._generation)
+        successor._settled = self._settled
+        self._settled = True
+        return successor
+
     def _settle(self) -> bool:
         settled, self._settled = self._settled, True
         return not settled

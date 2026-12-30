@@ -3,7 +3,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from conftest import FakeTime
+from conftest import FakeTime, circuit, new_executor, open_circuit
 
 from aegis_ai.core.config import Settings
 from aegis_ai.providers import (
@@ -11,7 +11,6 @@ from aegis_ai.providers import (
     MockLLMProvider,
     ProviderError,
     ProviderNotFoundError,
-    ProviderRegistry,
     ProviderTimeoutError,
     ProviderUnavailableError,
     resolve_model,
@@ -19,12 +18,9 @@ from aegis_ai.providers import (
 from aegis_ai.resilience import (
     CircuitBreakerOpenError,
     CircuitBreakerRegistry,
-    CircuitSnapshot,
     CircuitState,
     DeadlineExceededError,
     ExecutionResult,
-    build_circuit_breakers,
-    build_executor,
 )
 from aegis_ai.schemas import ChatCompletionRequest, ChatCompletionResponse
 
@@ -93,26 +89,6 @@ class GatedProvider(ScriptedProvider):
         return await super().complete(request)
 
 
-@pytest.fixture
-def breakers(fake_time: FakeTime) -> CircuitBreakerRegistry:
-    """Circuit breakers that a test shares between requests; two failures open a circuit."""
-    return build_circuit_breakers(
-        Settings(circuit_breaker_failure_threshold=2), clock=fake_time.clock
-    )
-
-
-def circuit(breakers: CircuitBreakerRegistry, name: str = "openai") -> CircuitSnapshot:
-    return breakers.get(name).snapshot()
-
-
-def open_circuit(breakers: CircuitBreakerRegistry, name: str, cooldown: float = 30.0) -> None:
-    breaker = breakers.get(name)
-    while breaker.accepts_calls():
-        permit = breaker.try_acquire()
-        assert permit is not None
-        permit.record_failure(cooldown)
-
-
 async def run(
     fake_time: FakeTime,
     *providers: BaseLLMProvider,
@@ -122,19 +98,7 @@ async def run(
     **overrides: Any,
 ) -> ExecutionResult:
     """Execute one request; the first provider is the default one unless overridden."""
-    registry = ProviderRegistry()
-    for provider in providers:
-        registry.register(provider)
-    settings = Settings(
-        **{"default_provider": providers[0].name, "retry_jitter": False, **overrides}
-    )
-    executor = build_executor(
-        settings,
-        registry,
-        breakers or build_circuit_breakers(settings, clock=fake_time.clock),
-        sleep=fake_time.sleep,
-        clock=fake_time.clock,
-    )
+    executor = new_executor(fake_time, *providers, breakers=breakers, **overrides)
     request = ChatCompletionRequest.model_validate(
         {"model": model, "messages": [{"role": "user", "content": "Hello"}]}
     )

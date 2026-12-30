@@ -1,6 +1,6 @@
 import asyncio
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from dataclasses import dataclass
 
 from aegis_ai.core.config import Settings
@@ -13,9 +13,14 @@ from aegis_ai.providers import (
     ProviderUnavailableError,
     is_portable_model,
 )
-from aegis_ai.resilience.circuit_breaker import CircuitBreakerOpenError, CircuitBreakerRegistry
+from aegis_ai.resilience.circuit_breaker import (
+    CircuitBreakerOpenError,
+    CircuitBreakerRegistry,
+    CircuitPermit,
+)
 from aegis_ai.resilience.retry import Deadline, DeadlineExceededError, RetryPolicy
-from aegis_ai.schemas import ChatCompletionRequest, ChatCompletionResponse
+from aegis_ai.resilience.stream import CommittedStream
+from aegis_ai.schemas import ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse
 
 
 @dataclass(frozen=True)
@@ -25,6 +30,27 @@ class ExecutionResult:
     fallback_used: bool
     # Upstream calls made for the request, across all providers.
     attempts: int
+
+
+@dataclass(frozen=True)
+class StreamExecutionResult:
+    # Must be read to the end or closed, because it holds a circuit permit and a connection.
+    stream: CommittedStream
+    provider_name: str
+    fallback_used: bool
+    attempts: int
+
+
+@dataclass(frozen=True)
+class _Served[T]:
+    """What the first successful call returned, and how the request got there."""
+
+    value: T
+    provider_name: str
+    fallback_used: bool
+    attempts: int
+    # Still open, because only the caller knows when the call has really succeeded.
+    permit: CircuitPermit
 
 
 class ResilientExecutor:
@@ -58,7 +84,37 @@ class ResilientExecutor:
     async def execute(
         self, request: ChatCompletionRequest, pinned_provider: str | None = None
     ) -> ExecutionResult:
-        """Return the first successful completion.
+        """Return the first successful completion."""
+        served = await self._serve(request, pinned_provider, _complete)
+        served.permit.record_success()
+        return ExecutionResult(
+            served.value, served.provider_name, served.fallback_used, served.attempts
+        )
+
+    async def execute_stream(
+        self, request: ChatCompletionRequest, pinned_provider: str | None = None
+    ) -> StreamExecutionResult:
+        """Return the first stream that has delivered a chunk.
+
+        Until then, everything works as for a normal completion, including the deadline. From then
+        on the provider can no longer be replaced, and only the pause between chunks is limited.
+        """
+        served = await self._serve(request, pinned_provider, _open_stream)
+        first, rest = served.value
+        return StreamExecutionResult(
+            CommittedStream(first, rest, served.permit),
+            served.provider_name,
+            served.fallback_used,
+            served.attempts,
+        )
+
+    async def _serve[T](
+        self,
+        request: ChatCompletionRequest,
+        pinned_provider: str | None,
+        call: Callable[[BaseLLMProvider, ChatCompletionRequest], Awaitable[T]],
+    ) -> _Served[T]:
+        """Call the providers in turn until a call succeeds.
 
         A pinned provider is retried but never replaced. Without one, the default provider is
         tried first and then every fallback provider in order. Providers with an open circuit are
@@ -104,7 +160,7 @@ class ResilientExecutor:
                     time_left = deadline.remaining()
                     try:
                         async with deadline.enforce():
-                            response = await provider.complete(request)
+                            value = await call(provider, request)
                     except DeadlineExceededError:
                         # A provider that never had its full timeout had no fair chance to answer.
                         if timed_out or time_left >= self._provider_timeout:
@@ -119,8 +175,9 @@ class ResilientExecutor:
                         if breaker.policy.opens_immediately(retry_after):
                             break
                     else:
-                        permit.record_success()
-                        return ExecutionResult(response, provider.name, fallback_used, attempts)
+                        return _Served(
+                            value, provider.name, fallback_used, attempts, permit.hand_over()
+                        )
                 permit.record_failure(retry_after)
 
         if last_error is None:
@@ -148,6 +205,26 @@ class ResilientExecutor:
 
     def _any_accepts_calls(self, providers: Iterable[BaseLLMProvider]) -> bool:
         return any(self._breakers.get(provider.name).accepts_calls() for provider in providers)
+
+
+async def _complete(
+    provider: BaseLLMProvider, request: ChatCompletionRequest
+) -> ChatCompletionResponse:
+    return await provider.complete(request)
+
+
+async def _open_stream(
+    provider: BaseLLMProvider, request: ChatCompletionRequest
+) -> tuple[ChatCompletionChunk, AsyncGenerator[ChatCompletionChunk, None]]:
+    """Start a stream and return its first chunk with the rest of it."""
+    stream = provider.stream_chat_completion(request)
+    try:
+        return await anext(stream), stream
+    except StopAsyncIteration:
+        raise ProviderUnavailableError(f"{provider.name} returned an empty stream") from None
+    except BaseException:
+        await stream.aclose()
+        raise
 
 
 def build_executor(
