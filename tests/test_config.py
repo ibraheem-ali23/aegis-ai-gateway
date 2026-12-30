@@ -38,6 +38,14 @@ def test_settings_read_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.ollama_base_url == "http://localhost:11434"
 
 
+def test_connection_pool_defaults() -> None:
+    settings = Settings()
+
+    assert settings.http_max_connections == 100
+    assert settings.http_max_keepalive_connections == 20
+    assert settings.http_pool_timeout_seconds == 5.0
+
+
 def test_resilience_defaults() -> None:
     settings = Settings()
 
@@ -67,6 +75,11 @@ def test_local_prompts_stay_local_by_default() -> None:
     ("field", "value"),
     [
         ("provider_timeout_seconds", 0),
+        ("http_max_connections", 0),
+        ("http_max_connections", 19),
+        ("http_max_keepalive_connections", -1),
+        ("http_max_keepalive_connections", 101),
+        ("http_pool_timeout_seconds", 0),
         ("retry_max_attempts", 0),
         ("retry_base_delay_seconds", -0.1),
         ("retry_max_delay_seconds", -0.1),
@@ -81,6 +94,12 @@ def test_local_prompts_stay_local_by_default() -> None:
 def test_out_of_range_values_are_rejected(field: str, value: float) -> None:
     with pytest.raises(ValidationError):
         Settings(**{field: value})
+
+
+def test_all_connections_may_be_kept_open() -> None:
+    settings = Settings(http_max_connections=5, http_max_keepalive_connections=5)
+
+    assert settings.http_max_keepalive_connections == 5
 
 
 def test_maximum_cooldown_covers_the_recovery_timeout(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,3 +1,5 @@
+import httpx
+
 from aegis_ai.core.config import Settings
 from aegis_ai.providers.base import BaseLLMProvider, ProviderNotFoundError
 from aegis_ai.providers.gemini import GeminiProvider
@@ -31,8 +33,14 @@ class ProviderRegistry:
         return self.get(default_name)
 
 
-def build_provider_registry(settings: Settings) -> ProviderRegistry:
-    """Register the mock provider and every real provider that is configured."""
+def build_provider_registry(
+    settings: Settings, *, client: httpx.AsyncClient | None = None
+) -> ProviderRegistry:
+    """Register the mock provider and every real provider that is configured.
+
+    The providers share the given client but do not close it. Without one, they open a new client
+    for each call.
+    """
     registry = ProviderRegistry()
     registry.register(MockLLMProvider())
     if settings.openai_api_key:
@@ -42,6 +50,7 @@ def build_provider_registry(settings: Settings) -> ProviderRegistry:
                 base_url=settings.openai_base_url,
                 default_model=settings.openai_default_model,
                 timeout=settings.provider_timeout_seconds,
+                client=client,
             )
         )
     if settings.gemini_api_key:
@@ -51,6 +60,7 @@ def build_provider_registry(settings: Settings) -> ProviderRegistry:
                 base_url=settings.gemini_base_url,
                 default_model=settings.gemini_default_model,
                 timeout=settings.provider_timeout_seconds,
+                client=client,
             )
         )
     if settings.ollama_base_url:
@@ -59,6 +69,7 @@ def build_provider_registry(settings: Settings) -> ProviderRegistry:
                 base_url=settings.ollama_base_url,
                 default_model=settings.ollama_default_model,
                 timeout=settings.provider_timeout_seconds,
+                client=client,
             )
         )
     return registry

@@ -26,6 +26,19 @@ class ProviderUnavailableError(ProviderError):
         self.retry_after = retry_after
 
 
+class GatewayOverloadedError(Exception):
+    """The gateway has no capacity left to call a provider.
+
+    This is not a ProviderError on purpose: no provider is at fault, so the request must not be
+    retried, sent to another provider, or counted against a circuit. retry_after is the number of
+    seconds the client should wait.
+    """
+
+    def __init__(self, *args: object, retry_after: float = 1.0) -> None:
+        super().__init__(*args)
+        self.retry_after = retry_after
+
+
 class BaseLLMProvider(ABC):
     """Common interface for LLM backends.
 

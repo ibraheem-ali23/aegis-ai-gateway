@@ -76,6 +76,9 @@ to override the defaults.
 | `DEFAULT_PROVIDER` | `mock` | Provider used when a request does not select one |
 | `DEFAULT_MODEL` | `auto` | Model used when a request does not specify one; `auto` selects the provider's default |
 | `PROVIDER_TIMEOUT_SECONDS` | `30.0` | Timeout for a single call to a provider |
+| `HTTP_MAX_CONNECTIONS` | `100` | Connections to all providers together, which limits the number of simultaneous upstream calls |
+| `HTTP_MAX_KEEPALIVE_CONNECTIONS` | `20` | Idle connections kept open for reuse; not higher than `HTTP_MAX_CONNECTIONS` |
+| `HTTP_POOL_TIMEOUT_SECONDS` | `5.0` | Time to wait for a free connection before the request fails with 503; keep it below `PROVIDER_TIMEOUT_SECONDS` |
 | `RETRY_MAX_ATTEMPTS` | `3` | Attempts per provider, including the first one |
 | `RETRY_BASE_DELAY_SECONDS` | `0.5` | Wait after the first failure; doubles with each further one |
 | `RETRY_MAX_DELAY_SECONDS` | `8.0` | Upper limit for that wait |
@@ -180,6 +183,8 @@ Requests with `"stream": true` return 501 until streaming is implemented.
   Providers that are not enabled are skipped, and `mock` is never used as a fallback.
 - A request pinned with `X-Aegis-Provider` is retried but never sent to another provider.
 - Other errors, such as a rejected API key or an invalid request, are returned immediately.
+- If all `HTTP_MAX_CONNECTIONS` are in use, the request fails with 503 after `HTTP_POOL_TIMEOUT_SECONDS`.
+  No provider is at fault, so there is no retry or fallback and no circuit is affected.
 - `REQUEST_TOTAL_DEADLINE_SECONDS` limits the whole request. After a provider hangs for
   `PROVIDER_TIMEOUT_SECONDS`, the fallbacks share the time that is left; lower that timeout to give
   them more.
@@ -248,7 +253,7 @@ to its entry. Probes take at most 5 seconds and never change a circuit.
 | --- | --- |
 | 404 | The selected provider is not registered |
 | 502 | The provider failed or rejected the request |
-| 503 | All usable circuits are open; `Retry-After` says when to try again |
+| 503 | All usable circuits are open, or the gateway has no free connection; `Retry-After` says when to try again |
 | 504 | The provider timed out or the request deadline passed |
 
 ## Tests

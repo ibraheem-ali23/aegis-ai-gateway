@@ -1,3 +1,5 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI
@@ -6,7 +8,7 @@ from pydantic import BaseModel
 from aegis_ai import __version__
 from aegis_ai.api.routes import router
 from aegis_ai.core.config import Settings, get_settings
-from aegis_ai.providers import build_provider_registry
+from aegis_ai.providers import build_provider_registry, create_http_client
 from aegis_ai.resilience import build_circuit_breakers
 
 
@@ -28,13 +30,25 @@ def health(settings: Annotated[Settings, Depends(get_settings)]) -> HealthRespon
 
 
 def create_app() -> FastAPI:
-    """Create the application with its own providers and circuit breakers.
+    """Create the application with its own circuit breakers, HTTP client, and providers.
 
-    Both live as long as the application, because circuit state has to persist across requests.
+    All of them live as long as the application, because circuit state and open connections have to
+    persist across requests. The client belongs to the event loop of the server, so it is created
+    with the providers on startup and closed on shutdown.
     """
     settings = get_settings()
-    app = FastAPI(title=settings.app_name, version=__version__)
-    app.state.provider_registry = build_provider_registry(settings)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        client = create_http_client(settings)
+        try:
+            app.state.http_client = client
+            app.state.provider_registry = build_provider_registry(settings, client=client)
+            yield
+        finally:
+            await client.aclose()
+
+    app = FastAPI(title=settings.app_name, version=__version__, lifespan=lifespan)
     app.state.circuit_breakers = build_circuit_breakers(settings)
     app.include_router(router)
     app.add_api_route("/health", health, methods=["GET"])

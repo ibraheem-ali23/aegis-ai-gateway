@@ -1,14 +1,14 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from typing import Any
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from aegis_ai import main
 from aegis_ai.api.routes import get_executor
 from aegis_ai.core.config import Settings, get_settings
-from aegis_ai.main import create_app
-from aegis_ai.providers import build_provider_registry
 from aegis_ai.resilience import build_circuit_breakers, build_executor
 
 OPENAI_OK = httpx.Response(
@@ -33,6 +33,7 @@ class Upstreams:
             "ollama": [OLLAMA_OK],
         }
         self.requests: list[tuple[str, httpx.Request]] = []
+        self.clients: list[httpx.AsyncClient] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         vendor = request.url.host.removesuffix(".test")
@@ -87,15 +88,25 @@ def isolated_settings(monkeypatch: pytest.MonkeyPatch) -> None:
 def upstreams(monkeypatch: pytest.MonkeyPatch) -> Upstreams:
     upstreams = Upstreams()
     real_client = httpx.AsyncClient
-    monkeypatch.setattr(
-        httpx, "AsyncClient", lambda **_: real_client(transport=httpx.MockTransport(upstreams))
-    )
+
+    def create_client(**options: Any) -> httpx.AsyncClient:
+        client = real_client(**options, transport=httpx.MockTransport(upstreams))
+        upstreams.clients.append(client)
+        return client
+
+    monkeypatch.setattr(httpx, "AsyncClient", create_client)
     return upstreams
 
 
 @pytest.fixture
-def start_gateway(upstreams: Upstreams, fake_time: FakeTime) -> GatewayFactory:
-    """Start gateways with every provider enabled and openai as the default."""
+def start_gateway(
+    upstreams: Upstreams, fake_time: FakeTime, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[GatewayFactory]:
+    """Start gateways with every provider enabled and openai as the default.
+
+    They run their lifespan like on a server and are shut down after the test.
+    """
+    running = ExitStack()
 
     def start(**overrides: Any) -> TestClient:
         settings = Settings(
@@ -110,8 +121,8 @@ def start_gateway(upstreams: Upstreams, fake_time: FakeTime) -> GatewayFactory:
                 **overrides,
             }
         )
-        app = create_app()
-        app.state.provider_registry = build_provider_registry(settings)
+        monkeypatch.setattr(main, "get_settings", lambda: settings)
+        app = main.create_app()
         app.state.circuit_breakers = build_circuit_breakers(settings, clock=fake_time.clock)
         app.dependency_overrides[get_settings] = lambda: settings
         app.dependency_overrides[get_executor] = lambda: build_executor(
@@ -121,6 +132,7 @@ def start_gateway(upstreams: Upstreams, fake_time: FakeTime) -> GatewayFactory:
             sleep=fake_time.sleep,
             clock=fake_time.clock,
         )
-        return TestClient(app)
+        return running.enter_context(TestClient(app))
 
-    return start
+    with running:
+        yield start

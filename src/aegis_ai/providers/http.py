@@ -3,18 +3,21 @@ import math
 import ssl
 import time
 from abc import abstractmethod
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any
 from uuid import uuid4
 
 import httpx
 
+from aegis_ai.core.config import Settings
 from aegis_ai.providers.base import (
     BaseLLMProvider,
+    GatewayOverloadedError,
     ProviderError,
     ProviderTimeoutError,
     ProviderUnavailableError,
@@ -40,6 +43,22 @@ def get_ssl_context() -> ssl.SSLContext:
     return httpx.create_ssl_context()
 
 
+def create_http_client(settings: Settings) -> httpx.AsyncClient:
+    """Create the client that all providers share, so that they can reuse connections."""
+    return httpx.AsyncClient(
+        limits=httpx.Limits(
+            max_connections=settings.http_max_connections,
+            max_keepalive_connections=settings.http_max_keepalive_connections,
+        ),
+        timeout=httpx.Timeout(
+            settings.provider_timeout_seconds, pool=settings.http_pool_timeout_seconds
+        ),
+        verify=get_ssl_context(),
+        # Requests of different users share this client, so no cookies are kept between them.
+        cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
+    )
+
+
 class HTTPLLMProvider(BaseLLMProvider):
     """Base for providers reached over HTTP.
 
@@ -61,7 +80,7 @@ class HTTPLLMProvider(BaseLLMProvider):
         self.default_model = default_model
         self.timeout = timeout
         self._client = client
-        # Loaded here rather than on the first call, because providers are created in a thread.
+        # Loaded here rather than on the first call, which would block all other requests.
         self._ssl_context = get_ssl_context()
 
     @abstractmethod
@@ -91,7 +110,7 @@ class HTTPLLMProvider(BaseLLMProvider):
     async def health_check(self) -> bool:
         try:
             response = await self._send("GET", self.health_path)
-        except ProviderError:
+        except (ProviderError, GatewayOverloadedError):
             return False
         return response.is_success
 
@@ -106,15 +125,29 @@ class HTTPLLMProvider(BaseLLMProvider):
     async def _send(
         self, method: str, path: str, payload: dict[str, Any] | None = None
     ) -> httpx.Response:
-        try:
+        with self._map_transport_errors():
             async with self._http_client() as client:
                 return await client.request(
                     method,
                     f"{self.base_url}{path}",
                     json=payload,
                     headers=self._headers(),
-                    timeout=self.timeout,
+                    timeout=self._timeouts(client),
                 )
+
+    def _timeouts(self, client: httpx.AsyncClient) -> httpx.Timeout:
+        # Waiting for a free connection is limited by the client that owns the pool.
+        return httpx.Timeout(self.timeout, pool=client.timeout.pool)
+
+    @contextmanager
+    def _map_transport_errors(self) -> Iterator[None]:
+        try:
+            yield
+        except httpx.PoolTimeout as error:
+            # This is a TimeoutException too, but the provider was never contacted.
+            raise GatewayOverloadedError(
+                "The gateway has no free connection to a provider", retry_after=1.0
+            ) from error
         except httpx.TimeoutException as error:
             raise ProviderTimeoutError(
                 f"{self.name} did not respond within {self.timeout:g} seconds"

@@ -19,6 +19,11 @@ class Settings(BaseSettings):
     default_model: str = "auto"
     provider_timeout_seconds: float = Field(default=30.0, gt=0)
 
+    # Limits of the connection pool that all providers share.
+    http_max_connections: int = Field(default=100, ge=1)
+    http_max_keepalive_connections: int = Field(default=20, ge=0)
+    http_pool_timeout_seconds: float = Field(default=5.0, gt=0)
+
     # Attempts per provider, including the first one.
     retry_max_attempts: int = Field(default=3, ge=1)
     retry_base_delay_seconds: float = Field(default=0.5, ge=0)
@@ -50,7 +55,16 @@ class Settings(BaseSettings):
     ollama_base_url: str | None = None
     ollama_default_model: str = "llama3.2"
 
-    # A model validator would put all settings, including the API keys, into its error message.
+    # Limits that depend on each other are checked by field validators. A model validator would put
+    # all settings, including the API keys, into its error message.
+    @field_validator("http_max_keepalive_connections")
+    @classmethod
+    def _fit_connection_limit(cls, value: int, info: ValidationInfo) -> int:
+        max_connections = info.data.get("http_max_connections")
+        if max_connections is not None and value > max_connections:
+            raise ValueError("must not be higher than HTTP_MAX_CONNECTIONS")
+        return value
+
     @field_validator("circuit_breaker_max_cooldown_seconds")
     @classmethod
     def _cover_recovery_timeout(cls, value: float, info: ValidationInfo) -> float:

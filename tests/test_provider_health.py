@@ -139,11 +139,11 @@ def test_unhealthy_when_every_real_provider_is_open(
 
 
 def test_mock_counts_when_it_is_the_only_provider() -> None:
-    client = TestClient(create_app())
-    assert health(client)["status"] == "healthy"
+    with TestClient(create_app()) as client:
+        assert health(client)["status"] == "healthy"
 
-    open_circuit(client, "mock")
-    assert health(client)["status"] == "unhealthy"
+        open_circuit(client, "mock")
+        assert health(client)["status"] == "unhealthy"
 
 
 def test_mock_is_ignored_next_to_real_providers(start_gateway: GatewayFactory) -> None:

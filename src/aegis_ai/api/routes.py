@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from aegis_ai.api.provider_health import ProvidersHealthResponse, report_provider_health
 from aegis_ai.core.config import Settings, get_settings
 from aegis_ai.providers import (
+    GatewayOverloadedError,
     ProviderError,
     ProviderNotFoundError,
     ProviderRegistry,
@@ -56,13 +57,13 @@ def get_executor(
 ExecutorDep = Annotated[ResilientExecutor, Depends(get_executor)]
 
 
-def _to_http_exception(error: ProviderError) -> HTTPException:
+def _to_http_exception(error: ProviderError | GatewayOverloadedError) -> HTTPException:
     headers = None
     if isinstance(error, ProviderNotFoundError):
         status_code = status.HTTP_404_NOT_FOUND
     elif isinstance(error, ProviderTimeoutError):
         status_code = status.HTTP_504_GATEWAY_TIMEOUT
-    elif isinstance(error, CircuitBreakerOpenError):
+    elif isinstance(error, CircuitBreakerOpenError | GatewayOverloadedError):
         status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         headers = {"Retry-After": str(max(1, math.ceil(error.retry_after)))}
     else:
@@ -93,7 +94,7 @@ async def create_chat_completion(
     resolved = request.model_copy(update={"model": request.model or settings.default_model})
     try:
         result = await executor.execute(resolved, provider_name)
-    except ProviderError as error:
+    except (ProviderError, GatewayOverloadedError) as error:
         raise _to_http_exception(error) from error
 
     response.headers[PROVIDER_HEADER] = result.provider_name
