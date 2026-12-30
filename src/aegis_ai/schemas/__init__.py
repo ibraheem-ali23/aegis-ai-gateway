@@ -1,21 +1,33 @@
 from aegis_ai.schemas.chat import (
     ChatChoice,
+    ChatCompletionChunk,
+    ChatCompletionChunkChoice,
     ChatCompletionRequest,
     ChatCompletionResponse,
     ChatMessage,
+    ChunkDelta,
     ResponseMessage,
+    StreamOptions,
     ToolCall,
+    ToolCallDelta,
+    ToolCallFunctionDelta,
     ToolFunctionCall,
     UsageInfo,
 )
 
 __all__ = [
     "ChatChoice",
+    "ChatCompletionChunk",
+    "ChatCompletionChunkChoice",
     "ChatCompletionRequest",
     "ChatCompletionResponse",
     "ChatMessage",
+    "ChunkDelta",
     "ResponseMessage",
+    "StreamOptions",
     "ToolCall",
+    "ToolCallDelta",
+    "ToolCallFunctionDelta",
     "ToolFunctionCall",
     "UsageInfo",
 ]

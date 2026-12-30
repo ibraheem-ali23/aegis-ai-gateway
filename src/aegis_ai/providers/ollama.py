@@ -7,7 +7,9 @@ from aegis_ai.providers.http import (
     requested_json_schema,
     tool_names_by_id,
 )
+from aegis_ai.providers.streaming import StreamTranslator
 from aegis_ai.schemas import (
+    ChatCompletionChunk,
     ChatCompletionRequest,
     ChatCompletionResponse,
     ChatMessage,
@@ -16,12 +18,29 @@ from aegis_ai.schemas import (
 )
 
 
+class OllamaStreamTranslator(StreamTranslator):
+    def translate(self, event: dict[str, Any]) -> list[ChatCompletionChunk]:
+        message = event["message"]
+        chunks = self._start(event.get("model"))
+        if message.get("content"):
+            chunks.append(self._chunks.text(message["content"]))
+        chunks += [self._chunks.tool_call(call) for call in _parse_tool_calls(message)]
+
+        if event.get("done"):
+            self.done = True
+            chunks.append(self._chunks.finish(_finish_reason(event)))
+            if self._include_usage:
+                chunks.append(self._chunks.usage(*_count_tokens(event)))
+        return chunks
+
+
 class OllamaProvider(HTTPLLMProvider):
     """Models served by an Ollama instance."""
 
     name = "ollama"
     is_local = True
     health_path = "/api/tags"
+    stream_translator = OllamaStreamTranslator
 
     def _build_request(
         self, request: ChatCompletionRequest, model: str
@@ -50,6 +69,16 @@ class OllamaProvider(HTTPLLMProvider):
             payload["format"] = requested_json_schema(response_format) or "json"
         return "/api/chat", payload
 
+    def _build_stream_request(
+        self, request: ChatCompletionRequest, model: str
+    ) -> tuple[str, dict[str, Any]]:
+        path, payload = self._build_request(request, model)
+        return path, {**payload, "stream": True}
+
+    def _event_data(self, line: bytes) -> bytes:
+        # Ollama streams one JSON object per line instead of server-sent events.
+        return line.strip()
+
     def _build_message(self, message: ChatMessage, tool_names: dict[str, str]) -> dict[str, Any]:
         result: dict[str, Any] = {"role": message.role, "content": message.content}
         if message.role == "tool":
@@ -70,21 +99,33 @@ class OllamaProvider(HTTPLLMProvider):
 
     def _parse_response(self, body: dict[str, Any], model: str) -> ChatCompletionResponse:
         message = body["message"]
-        tool_calls = [
-            ToolCall(
-                id=call.get("id") or new_id("call_"),
-                function=ToolFunctionCall(
-                    name=call["function"]["name"],
-                    arguments=encode_arguments(call["function"].get("arguments") or {}),
-                ),
-            )
-            for call in message.get("tool_calls") or []
-        ]
+        prompt_tokens, completion_tokens = _count_tokens(body)
         return self._single_choice_response(
             model=body.get("model") or model,
             content=message.get("content") or "",
-            tool_calls=tool_calls,
-            finish_reason="length" if body.get("done_reason") == "length" else "stop",
-            prompt_tokens=body.get("prompt_eval_count") or 0,
-            completion_tokens=body.get("eval_count") or 0,
+            tool_calls=_parse_tool_calls(message),
+            finish_reason=_finish_reason(body),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
         )
+
+
+def _parse_tool_calls(message: dict[str, Any]) -> list[ToolCall]:
+    return [
+        ToolCall(
+            id=call.get("id") or new_id("call_"),
+            function=ToolFunctionCall(
+                name=call["function"]["name"],
+                arguments=encode_arguments(call["function"].get("arguments") or {}),
+            ),
+        )
+        for call in message.get("tool_calls") or []
+    ]
+
+
+def _finish_reason(body: dict[str, Any]) -> str:
+    return "length" if body.get("done_reason") == "length" else "stop"
+
+
+def _count_tokens(body: dict[str, Any]) -> tuple[int, int]:
+    return body.get("prompt_eval_count") or 0, body.get("eval_count") or 0

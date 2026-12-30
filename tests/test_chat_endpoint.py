@@ -30,7 +30,7 @@ CHAT_URL = "/v1/chat/completions"
 MESSAGES = [{"role": "user", "content": "Hello gateway"}]
 
 
-class FixedReplyProvider(BaseLLMProvider):
+class FixedReplyProvider(MockLLMProvider):
     """Provider that returns a given message and records the model it was asked for."""
 
     name = "fixed"
@@ -210,6 +210,7 @@ def test_registry_contains_configured_providers(
 def test_registry_passes_settings_to_providers() -> None:
     settings = Settings(
         provider_timeout_seconds=5,
+        stream_chunk_timeout_seconds=7,
         openai_api_key="test-key",
         openai_base_url="http://openai.test/v1",
         openai_default_model="openai-model",
@@ -222,11 +223,12 @@ def test_registry_passes_settings_to_providers() -> None:
     registry = build_provider_registry(settings)
 
     providers = [registry.get(name) for name in ("openai", "gemini", "ollama")]
-    assert [(p.base_url, p.default_model, p.timeout) for p in providers] == [
-        ("http://openai.test/v1", "openai-model", 5.0),
-        ("http://gemini.test", "gemini-model", 5.0),
-        ("http://ollama.test", "ollama-model", 5.0),
+    assert [(p.base_url, p.default_model) for p in providers] == [
+        ("http://openai.test/v1", "openai-model"),
+        ("http://gemini.test", "gemini-model"),
+        ("http://ollama.test", "ollama-model"),
     ]
+    assert {(p.timeout, p.stream_chunk_timeout) for p in providers} == {(5.0, 7.0)}
 
 
 def test_provider_header_selects_provider(client: TestClient) -> None:

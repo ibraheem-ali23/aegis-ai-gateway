@@ -1,3 +1,5 @@
+from typing import Any
+
 import httpx
 
 from aegis_ai.core.config import Settings
@@ -41,6 +43,11 @@ def build_provider_registry(
     The providers share the given client but do not close it. Without one, they open a new client
     for each call.
     """
+    options: dict[str, Any] = {
+        "timeout": settings.provider_timeout_seconds,
+        "stream_chunk_timeout": settings.stream_chunk_timeout_seconds,
+        "client": client,
+    }
     registry = ProviderRegistry()
     registry.register(MockLLMProvider())
     if settings.openai_api_key:
@@ -49,8 +56,7 @@ def build_provider_registry(
                 api_key=settings.openai_api_key,
                 base_url=settings.openai_base_url,
                 default_model=settings.openai_default_model,
-                timeout=settings.provider_timeout_seconds,
-                client=client,
+                **options,
             )
         )
     if settings.gemini_api_key:
@@ -59,8 +65,7 @@ def build_provider_registry(
                 api_key=settings.gemini_api_key,
                 base_url=settings.gemini_base_url,
                 default_model=settings.gemini_default_model,
-                timeout=settings.provider_timeout_seconds,
-                client=client,
+                **options,
             )
         )
     if settings.ollama_base_url:
@@ -68,8 +73,7 @@ def build_provider_registry(
             OllamaProvider(
                 base_url=settings.ollama_base_url,
                 default_model=settings.ollama_default_model,
-                timeout=settings.provider_timeout_seconds,
-                client=client,
+                **options,
             )
         )
     return registry

@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
+from collections.abc import AsyncGenerator
 
-from aegis_ai.schemas import ChatCompletionRequest, ChatCompletionResponse
+from aegis_ai.schemas import ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse
 
 
 class ProviderError(Exception):
@@ -53,6 +54,17 @@ class BaseLLMProvider(ABC):
     @abstractmethod
     async def complete(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
         """Return the completion for a chat request."""
+
+    @abstractmethod
+    def stream_chat_completion(
+        self, request: ChatCompletionRequest
+    ) -> AsyncGenerator[ChatCompletionChunk, None]:
+        """Yield the completion for a chat request in chunks.
+
+        Nothing is sent before the first iteration, which also raises errors such as a rejected
+        request. A reply that breaks off raises an error instead of ending normally. Closing the
+        generator cancels the call to the provider.
+        """
 
     @abstractmethod
     async def health_check(self) -> bool:

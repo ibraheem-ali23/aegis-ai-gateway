@@ -33,7 +33,7 @@ SLOW = ProviderTimeoutError("slow")
 OK = None
 
 
-class ScriptedProvider(BaseLLMProvider):
+class ScriptedProvider(MockLLMProvider):
     """Provider that plays back outcomes; the last one repeats."""
 
     def __init__(

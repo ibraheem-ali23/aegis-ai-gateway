@@ -1,3 +1,4 @@
+import json
 from typing import Any
 
 import pytest
@@ -5,9 +6,12 @@ from pydantic import ValidationError
 
 from aegis_ai.schemas import (
     ChatChoice,
+    ChatCompletionChunk,
+    ChatCompletionChunkChoice,
     ChatCompletionRequest,
     ChatCompletionResponse,
     ChatMessage,
+    ChunkDelta,
     ResponseMessage,
     ToolCall,
     ToolFunctionCall,
@@ -185,3 +189,55 @@ def test_response_message_carries_tool_calls() -> None:
 
     assert message.content == ""
     assert message.model_dump(exclude_none=True)["tool_calls"] == [TOOL_CALL]
+
+
+@pytest.mark.parametrize(
+    ("options", "include_usage"),
+    [({}, False), ({"include_usage": True}, True), ({"include_obfuscation": False}, False)],
+)
+def test_request_accepts_stream_options(options: dict[str, Any], include_usage: bool) -> None:
+    request = ChatCompletionRequest.model_validate(
+        {"messages": [{"role": "user", "content": "Hi"}], "stream": True, "stream_options": options}
+    )
+
+    assert request.stream_options.include_usage is include_usage
+
+
+@pytest.mark.parametrize(
+    ("choices", "usage", "expected"),
+    [
+        (
+            [ChatCompletionChunkChoice(delta=ChunkDelta(role="assistant", content=""))],
+            None,
+            {"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]},
+        ),
+        # The empty delta stays, because clients read it in every choice.
+        (
+            [ChatCompletionChunkChoice(delta=ChunkDelta(), finish_reason="stop")],
+            None,
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        ),
+        (
+            [],
+            UsageInfo(prompt_tokens=1, completion_tokens=2, total_tokens=3),
+            {
+                "choices": [],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+            },
+        ),
+    ],
+)
+def test_chunk_serializes_to_openai_shape(
+    choices: list[ChatCompletionChunkChoice], usage: UsageInfo | None, expected: dict[str, Any]
+) -> None:
+    chunk = ChatCompletionChunk(
+        id="chatcmpl-1", created=1700000000, model="m", choices=choices, usage=usage
+    )
+
+    assert json.loads(chunk.model_dump_json(exclude_none=True)) == {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1700000000,
+        "model": "m",
+        **expected,
+    }

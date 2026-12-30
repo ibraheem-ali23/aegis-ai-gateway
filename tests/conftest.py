@@ -1,4 +1,6 @@
-from collections.abc import Callable, Iterator
+import asyncio
+import json
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import ExitStack
 from typing import Any
 
@@ -21,6 +23,44 @@ OLLAMA_OK = httpx.Response(200, json={"message": {"content": "From ollama"}})
 UNAVAILABLE = httpx.Response(503, json={"error": "private upstream detail"})
 
 Outcome = httpx.Response | Exception
+
+
+class STALL:
+    """Marks the point where a fake body stops sending but keeps the connection open."""
+
+
+class FakeBody(httpx.AsyncByteStream):
+    """Response body that plays back its parts; an exception breaks the connection."""
+
+    def __init__(self, *parts: bytes | Exception | type[STALL]) -> None:
+        self.parts = parts
+        self.closed = False
+        self.read_to_end = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for part in self.parts:
+            if part is STALL:
+                await asyncio.Event().wait()
+            if isinstance(part, Exception):
+                raise part
+            yield part
+        self.read_to_end = True
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def sse(*events: Any) -> bytes:
+    """Encode server-sent events as OpenAI and Gemini do."""
+    return b"".join(
+        b"data: " + (event if isinstance(event, bytes) else json.dumps(event).encode()) + b"\n\n"
+        for event in events
+    )
+
+
+def ndjson(*events: Any) -> bytes:
+    """Encode one JSON object per line as Ollama does."""
+    return b"".join(json.dumps(event).encode() + b"\n" for event in events)
 
 
 class Upstreams:

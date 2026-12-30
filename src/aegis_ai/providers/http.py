@@ -1,9 +1,10 @@
+import asyncio
 import json
 import math
 import ssl
 import time
 from abc import abstractmethod
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -23,8 +24,10 @@ from aegis_ai.providers.base import (
     ProviderUnavailableError,
 )
 from aegis_ai.providers.model_map import resolve_model
+from aegis_ai.providers.streaming import StreamTranslator, drain, split_lines
 from aegis_ai.schemas import (
     ChatChoice,
+    ChatCompletionChunk,
     ChatCompletionRequest,
     ChatCompletionResponse,
     ChatMessage,
@@ -32,6 +35,8 @@ from aegis_ai.schemas import (
     ToolCall,
     UsageInfo,
 )
+
+END_OF_STREAM = b"[DONE]"
 
 
 @lru_cache
@@ -67,6 +72,7 @@ class HTTPLLMProvider(BaseLLMProvider):
     """
 
     health_path: str
+    stream_translator: type[StreamTranslator]
 
     def __init__(
         self,
@@ -74,11 +80,13 @@ class HTTPLLMProvider(BaseLLMProvider):
         base_url: str,
         default_model: str,
         timeout: float = 30.0,
+        stream_chunk_timeout: float = 30.0,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.default_model = default_model
         self.timeout = timeout
+        self.stream_chunk_timeout = stream_chunk_timeout
         self._client = client
         # Loaded here rather than on the first call, which would block all other requests.
         self._ssl_context = get_ssl_context()
@@ -88,6 +96,12 @@ class HTTPLLMProvider(BaseLLMProvider):
         self, request: ChatCompletionRequest, model: str
     ) -> tuple[str, dict[str, Any]]:
         """Return the upstream path and JSON payload for a chat request."""
+
+    @abstractmethod
+    def _build_stream_request(
+        self, request: ChatCompletionRequest, model: str
+    ) -> tuple[str, dict[str, Any]]:
+        """Return the upstream path and JSON payload for a chat request with a streamed reply."""
 
     @abstractmethod
     def _parse_response(self, body: dict[str, Any], model: str) -> ChatCompletionResponse:
@@ -102,10 +116,84 @@ class HTTPLLMProvider(BaseLLMProvider):
 
         response = await self._send("POST", path, payload)
         self._raise_for_status(response)
-        try:
+        with self._reject_malformed():
             return self._parse_response(response.json(), model)
-        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
-            raise ProviderError(f"{self.name} returned a malformed response") from error
+
+    async def stream_chat_completion(
+        self, request: ChatCompletionRequest
+    ) -> AsyncGenerator[ChatCompletionChunk, None]:
+        model = resolve_model(self.name, request.model, self.default_model)
+        path, payload = self._build_stream_request(request, model)
+        include_usage = request.stream_options is not None and request.stream_options.include_usage
+        translator = self.stream_translator(model, include_usage=include_usage)
+
+        async with self._open_stream(path, payload) as response:
+            lines = split_lines(response.aiter_bytes())
+            if not response.is_success:
+                await drain(lines)
+                self._raise_for_status(response)
+
+            limit = self.timeout
+            while not translator.done and (data := await self._next_event(lines, limit)):
+                for chunk in self._translate_event(translator, data):
+                    yield chunk
+                limit = self.stream_chunk_timeout
+
+            if translator.done:
+                await drain(lines)
+            elif not translator.complete:
+                raise ProviderUnavailableError(f"{self.name} ended the stream too early")
+            for chunk in translator.end():
+                yield chunk
+
+    @asynccontextmanager
+    async def _open_stream(
+        self, path: str, payload: dict[str, Any]
+    ) -> AsyncIterator[httpx.Response]:
+        with self._map_transport_errors():
+            async with self._http_client() as client:
+                timeouts = self._timeouts(client).as_dict()
+                async with client.stream(
+                    "POST",
+                    f"{self.base_url}{path}",
+                    json=payload,
+                    headers=self._headers(),
+                    extensions={"timeout": timeouts},
+                ) as response:
+                    if response.is_success:
+                        # The body is read with a limit per event, which may be higher than this
+                        # one. The transport looks it up when it starts to read the body.
+                        timeouts["read"] = None
+                    yield response
+
+    async def _next_event(self, lines: AsyncIterator[bytes], limit: float) -> bytes | None:
+        """Return the data of the next event, or None at the end of the stream."""
+        try:
+            async with asyncio.timeout(limit):
+                async for line in lines:
+                    if data := self._event_data(line):
+                        return data
+        except (TimeoutError, httpx.TimeoutException) as error:
+            raise ProviderTimeoutError(f"{self.name} sent no data for {limit:g} seconds") from error
+        except httpx.RequestError as error:
+            raise ProviderUnavailableError(f"{self.name} dropped the connection") from error
+        return None
+
+    def _event_data(self, line: bytes) -> bytes:
+        """Return the data in a line of server-sent events, or nothing for any other line."""
+        return line.removeprefix(b"data:").strip() if line.startswith(b"data:") else b""
+
+    def _translate_event(
+        self, translator: StreamTranslator, data: bytes
+    ) -> list[ChatCompletionChunk]:
+        if data == END_OF_STREAM:
+            translator.done = True
+            return []
+        with self._reject_malformed():
+            event = json.loads(data)
+            if event.get("error"):
+                raise ProviderUnavailableError(f"{self.name} reported an error during the stream")
+            return translator.translate(event)
 
     async def health_check(self) -> bool:
         try:
@@ -156,6 +244,13 @@ class HTTPLLMProvider(BaseLLMProvider):
             raise ProviderUnavailableError(f"{self.name} could not be reached") from error
         except httpx.InvalidURL as error:
             raise ProviderError(f"{self.name} has an invalid base URL") from error
+
+    @contextmanager
+    def _reject_malformed(self) -> Iterator[None]:
+        try:
+            yield
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+            raise ProviderError(f"{self.name} returned a malformed response") from error
 
     def _raise_for_status(self, response: httpx.Response) -> None:
         if response.is_success:

@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     default_provider: str = "mock"
     default_model: str = "auto"
     provider_timeout_seconds: float = Field(default=30.0, gt=0)
+    # Longest pause between two parts of a streamed reply, after its first part has arrived.
+    stream_chunk_timeout_seconds: float = Field(default=30.0, gt=0)
 
     # Limits of the connection pool that all providers share.
     http_max_connections: int = Field(default=100, ge=1)

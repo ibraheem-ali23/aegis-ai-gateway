@@ -38,9 +38,11 @@ def test_settings_read_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.ollama_base_url == "http://localhost:11434"
 
 
-def test_connection_pool_defaults() -> None:
+def test_connection_defaults() -> None:
     settings = Settings()
 
+    assert settings.provider_timeout_seconds == 30.0
+    assert settings.stream_chunk_timeout_seconds == 30.0
     assert settings.http_max_connections == 100
     assert settings.http_max_keepalive_connections == 20
     assert settings.http_pool_timeout_seconds == 5.0
@@ -75,6 +77,7 @@ def test_local_prompts_stay_local_by_default() -> None:
     ("field", "value"),
     [
         ("provider_timeout_seconds", 0),
+        ("stream_chunk_timeout_seconds", 0),
         ("http_max_connections", 0),
         ("http_max_connections", 19),
         ("http_max_keepalive_connections", -1),

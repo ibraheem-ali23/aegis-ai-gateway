@@ -76,6 +76,7 @@ to override the defaults.
 | `DEFAULT_PROVIDER` | `mock` | Provider used when a request does not select one |
 | `DEFAULT_MODEL` | `auto` | Model used when a request does not specify one; `auto` selects the provider's default |
 | `PROVIDER_TIMEOUT_SECONDS` | `30.0` | Timeout for a single call to a provider |
+| `STREAM_CHUNK_TIMEOUT_SECONDS` | `30.0` | Longest pause between two parts of a streamed reply, after its first part has arrived |
 | `HTTP_MAX_CONNECTIONS` | `100` | Connections to all providers together, which limits the number of simultaneous upstream calls |
 | `HTTP_MAX_KEEPALIVE_CONNECTIONS` | `20` | Idle connections kept open for reuse; not higher than `HTTP_MAX_CONNECTIONS` |
 | `HTTP_POOL_TIMEOUT_SECONDS` | `5.0` | Time to wait for a free connection before the request fails with 503; keep it below `PROVIDER_TIMEOUT_SECONDS` |
