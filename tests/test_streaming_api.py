@@ -1,4 +1,3 @@
-import asyncio
 import json
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -6,19 +5,20 @@ from typing import Any
 import httpx
 import pytest
 from conftest import (
+    HANGING,
     STALL,
+    STREAMS,
     UNAVAILABLE,
+    Connection,
     FakeBody,
     FakeTime,
     GatewayFactory,
     Outcome,
     Upstreams,
     error_of,
-    ndjson,
     sse,
 )
 from fastapi.testclient import TestClient
-from starlette.requests import ClientDisconnect
 
 from aegis_ai.providers import MockLLMProvider, ProviderUnavailableError
 from aegis_ai.schemas import ChatCompletionChunk, ChatCompletionRequest
@@ -26,34 +26,6 @@ from aegis_ai.schemas import ChatCompletionChunk, ChatCompletionRequest
 CHAT_URL = "/v1/chat/completions"
 PROMPT = "private prompt text"
 SECRET = "private upstream detail"
-
-
-def openai_event(delta: dict[str, Any], finish_reason: str | None = None) -> dict[str, Any]:
-    choice = {"index": 0, "delta": delta, "finish_reason": finish_reason}
-    return {"id": "chatcmpl-1", "created": 1700000000, "model": "gpt-4o-mini", "choices": [choice]}
-
-
-STREAMS: dict[str, list[bytes]] = {
-    "openai": [
-        sse(openai_event({"role": "assistant", "content": ""})),
-        sse(openai_event({"content": "From"})),
-        sse(openai_event({"content": " openai"})),
-        sse(openai_event({}, "stop"), b"[DONE]"),
-    ],
-    "gemini": [
-        sse({"candidates": [{"content": {"parts": [{"text": "From"}]}}]}),
-        sse(
-            {"candidates": [{"content": {"parts": [{"text": " gemini"}]}, "finishReason": "STOP"}]}
-        ),
-    ],
-    "ollama": [
-        ndjson({"message": {"content": "From"}, "done": False}),
-        ndjson({"message": {"content": " ollama"}, "done": False}),
-        ndjson({"message": {"content": ""}, "done": True, "done_reason": "stop"}),
-    ],
-}
-# Starts an answer and then keeps the connection open without sending anything.
-HANGING = FakeBody(*STREAMS["openai"][:2], STALL)
 
 
 @pytest.fixture(autouse=True)
@@ -334,54 +306,6 @@ def test_error_event_always_has_a_message(start_gateway: GatewayFactory) -> None
     assert error["error"]["message"] == "Bad Gateway"
 
 
-class Connection:
-    """Client connection as an ASGI server presents it, which can break off at any point."""
-
-    def __init__(self, app: Any, *, breaks: str, spec_version: str = "2.3") -> None:
-        self.app = app
-        self.breaks = breaks
-        self.scope = {
-            "type": "http",
-            "asgi": {"version": "3.0", "spec_version": spec_version},
-            "http_version": "1.1",
-            "method": "POST",
-            "scheme": "http",
-            "path": CHAT_URL,
-            "raw_path": CHAT_URL.encode(),
-            "query_string": b"",
-            "headers": [(b"content-type", b"application/json"), (b"x-aegis-provider", b"openai")],
-        }
-        self.sent: list[dict[str, Any]] = []
-        self.request_was_read = False
-        self.disconnected = asyncio.Event()
-
-    @property
-    def body(self) -> str:
-        return b"".join(message.get("body", b"") for message in self.sent).decode()
-
-    async def run(self) -> None:
-        # A stream that is not cleaned up would hang here instead of failing the test.
-        async with asyncio.timeout(2):
-            await self.app(self.scope, self._receive, self._send)
-
-    async def _receive(self) -> dict[str, Any]:
-        if not self.request_was_read:
-            self.request_was_read = True
-            body = {"stream": True, "messages": [{"role": "user", "content": PROMPT}]}
-            return {"type": "http.request", "body": json.dumps(body).encode()}
-        await self.disconnected.wait()
-        return {"type": "http.disconnect"}
-
-    async def _send(self, message: dict[str, Any]) -> None:
-        self.sent.append(message)
-        if self.breaks == "while sending the headers" or "From" in self.body:
-            if self.breaks == "with an error":
-                raise OSError("connection lost")
-            self.disconnected.set()
-            if self.breaks != "while waiting for the provider":
-                await asyncio.Event().wait()
-
-
 @pytest.mark.parametrize(
     "breaks",
     ["while sending the headers", "while sending an event", "while waiting for the provider"],
@@ -419,8 +343,7 @@ def test_lost_connection_on_newer_servers_frees_a_half_open_circuit(
 
     # From version 2.4 on, servers report a disconnect by failing to send.
     connection = Connection(client.app, breaks="with an error", spec_version="2.4")
-    with pytest.raises(ClientDisconnect):
-        client.portal.call(connection.run)
+    client.portal.call(connection.run)
 
     assert upstreams.bodies[0].closed
     assert_streamed_by(ask(client, "openai"), "openai", fallback=False)

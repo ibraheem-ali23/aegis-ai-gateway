@@ -69,6 +69,11 @@ def describe_error(error: Exception) -> tuple[int, ErrorDetail]:
     )
 
 
+def error_context(detail: ErrorDetail) -> dict[str, str]:
+    """Return what to log about an error, including the message, which is written for clients."""
+    return {"error_code": detail.code, "error_message": detail.message}
+
+
 def log_unexpected_error(error: Exception) -> None:
     """Record an exception that points to a bug in the gateway."""
     logger.error("unhandled_exception", exc_info=error)
@@ -83,7 +88,7 @@ def register_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(Exception, _handle_unexpected_error)
 
 
-async def _handle_validation_error(_: Request, error: RequestValidationError) -> JSONResponse:
+async def _handle_validation_error(request: Request, error: RequestValidationError) -> JSONResponse:
     # Only the location and the message may be used. The rest quotes the rejected input, which can
     # be the prompt.
     first = error.errors()[0]
@@ -98,10 +103,10 @@ async def _handle_validation_error(_: Request, error: RequestValidationError) ->
         param=param,
         code="validation_error",
     )
-    return _respond(422, detail)
+    return _respond(request, 422, detail)
 
 
-async def _handle_http_exception(_: Request, error: HTTPException) -> JSONResponse:
+async def _handle_http_exception(request: Request, error: HTTPException) -> JSONResponse:
     status = error.status_code
     if status == 404:
         error_type = "not_found_error"
@@ -114,25 +119,27 @@ async def _handle_http_exception(_: Request, error: HTTPException) -> JSONRespon
         type=error_type,
         code=_HTTP_CODES.get(status, f"http_{status}"),
     )
-    return _respond(status, detail, error.headers)
+    return _respond(request, status, detail, error.headers)
 
 
 async def _handle_gateway_error(
-    _: Request, error: ProviderError | GatewayOverloadedError
+    request: Request, error: ProviderError | GatewayOverloadedError
 ) -> JSONResponse:
     status, detail = describe_error(error)
     retry_after: float | None = getattr(error, "retry_after", None)
     if retry_after is None:
-        return _respond(status, detail)
-    return _respond(status, detail, {"Retry-After": str(max(1, math.ceil(retry_after)))})
+        return _respond(request, status, detail)
+    headers = {"Retry-After": str(max(1, math.ceil(retry_after)))}
+    return _respond(request, status, detail, headers)
 
 
-async def _handle_unexpected_error(_: Request, error: Exception) -> JSONResponse:
+async def _handle_unexpected_error(request: Request, error: Exception) -> JSONResponse:
     log_unexpected_error(error)
-    return _respond(*describe_error(error))
+    return _respond(request, *describe_error(error))
 
 
 def _respond(
-    status: int, detail: ErrorDetail, headers: Mapping[str, str] | None = None
+    request: Request, status: int, detail: ErrorDetail, headers: Mapping[str, str] | None = None
 ) -> JSONResponse:
+    request.state.log_context.update(error_context(detail))
     return JSONResponse(ErrorResponse(error=detail).model_dump(), status, headers)

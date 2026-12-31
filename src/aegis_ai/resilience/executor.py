@@ -1,7 +1,9 @@
 import asyncio
+import logging
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from dataclasses import dataclass
+from typing import Any
 
 from aegis_ai.core.config import Settings
 from aegis_ai.providers import (
@@ -21,6 +23,8 @@ from aegis_ai.resilience.circuit_breaker import (
 from aegis_ai.resilience.retry import Deadline, DeadlineExceededError, RetryPolicy
 from aegis_ai.resilience.stream import CommittedStream
 from aegis_ai.schemas import ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -54,7 +58,11 @@ class _Served[T]:
 
 
 class ResilientExecutor:
-    """Serve requests with retries, circuit breakers, provider fallback, and a total deadline."""
+    """Serve requests with retries, circuit breakers, provider fallback, and a total deadline.
+
+    The log_context of a call receives the last provider that was called, whether it was a fallback,
+    and the number of attempts. Unlike the result, it also describes requests that fail.
+    """
 
     def __init__(
         self,
@@ -82,24 +90,30 @@ class ResilientExecutor:
         self._clock = clock
 
     async def execute(
-        self, request: ChatCompletionRequest, pinned_provider: str | None = None
+        self,
+        request: ChatCompletionRequest,
+        pinned_provider: str | None = None,
+        log_context: dict[str, Any] | None = None,
     ) -> ExecutionResult:
         """Return the first successful completion."""
-        served = await self._serve(request, pinned_provider, _complete)
+        served = await self._serve(request, pinned_provider, _complete, log_context)
         served.permit.record_success()
         return ExecutionResult(
             served.value, served.provider_name, served.fallback_used, served.attempts
         )
 
     async def execute_stream(
-        self, request: ChatCompletionRequest, pinned_provider: str | None = None
+        self,
+        request: ChatCompletionRequest,
+        pinned_provider: str | None = None,
+        log_context: dict[str, Any] | None = None,
     ) -> StreamExecutionResult:
         """Return the first stream that has delivered a chunk.
 
         Until then, everything works as for a normal completion, including the deadline. From then
         on the provider can no longer be replaced, and only the pause between chunks is limited.
         """
-        served = await self._serve(request, pinned_provider, _open_stream)
+        served = await self._serve(request, pinned_provider, _open_stream, log_context)
         first, rest = served.value
         return StreamExecutionResult(
             CommittedStream(first, rest, served.permit),
@@ -113,6 +127,7 @@ class ResilientExecutor:
         request: ChatCompletionRequest,
         pinned_provider: str | None,
         call: Callable[[BaseLLMProvider, ChatCompletionRequest], Awaitable[T]],
+        log_context: dict[str, Any] | None,
     ) -> _Served[T]:
         """Call the providers in turn until a call succeeds.
 
@@ -126,6 +141,10 @@ class ResilientExecutor:
         attempts = 0
         last_error: ProviderError | None = None
         blocked: list[CircuitBreakerOpenError] = []
+        log_context = {} if log_context is None else log_context
+        # The last provider that was called, or else the first one that was skipped, and the reason
+        # why the request needs another one.
+        given_up: tuple[str, str] | None = None
 
         providers = self._select_providers(pinned_provider)
         for position, provider in enumerate(providers):
@@ -134,9 +153,20 @@ class ResilientExecutor:
             if permit is None:
                 cooldown = breaker.snapshot().cooldown_remaining_seconds
                 blocked.append(CircuitBreakerOpenError(provider.name, cooldown))
+                given_up = given_up or (provider.name, "circuit_open")
                 continue
 
+            if given_up:
+                logger.warning(
+                    "provider_fallback",
+                    extra={
+                        "from_provider": given_up[0],
+                        "to_provider": provider.name,
+                        "reason": given_up[1],
+                    },
+                )
             fallback_used = position > 0
+            log_context.update(provider=provider.name, fallback_used=fallback_used)
             if fallback_used and not is_portable_model(request.model):
                 # Only the primary provider can be expected to know a custom model name.
                 request = request.model_copy(update={"model": None})
@@ -146,6 +176,7 @@ class ResilientExecutor:
             with permit:
                 retry_after: float | None = None
                 timed_out = False
+                reason = ""
                 for attempt_index in range(self._retry_policy.max_attempts):
                     if attempt_index > 0:
                         delay = self._retry_policy.delay(attempt_index - 1, retry_after)
@@ -154,9 +185,20 @@ class ResilientExecutor:
                                 f"No time left to retry before the request deadline: {last_error}"
                             )
                             break
+                        logger.warning(
+                            "provider_retry",
+                            extra={
+                                "provider": provider.name,
+                                "attempt": attempt_index,
+                                "max_attempts": self._retry_policy.max_attempts,
+                                "delay_seconds": round(delay, 3),
+                                "reason": reason,
+                            },
+                        )
                         await self._sleep(delay)
 
                     attempts += 1
+                    log_context["attempts"] = attempts
                     time_left = deadline.remaining()
                     try:
                         async with deadline.enforce():
@@ -168,10 +210,12 @@ class ResilientExecutor:
                         raise
                     except ProviderTimeoutError as error:
                         last_error, retry_after, timed_out = error, None, True
+                        reason = "timeout"
                         if self._any_accepts_calls(providers[position + 1 :]):
                             break
                     except ProviderUnavailableError as error:
                         last_error, retry_after = error, error.retry_after
+                        reason = "rate_limited" if error.rate_limited else "unavailable"
                         if breaker.policy.opens_immediately(retry_after):
                             break
                     else:
@@ -179,6 +223,7 @@ class ResilientExecutor:
                             value, provider.name, fallback_used, attempts, permit.hand_over()
                         )
                 permit.record_failure(retry_after)
+                given_up = (provider.name, reason)
 
         if last_error is None:
             # No provider was called, so the client should wait for the first one to come back.

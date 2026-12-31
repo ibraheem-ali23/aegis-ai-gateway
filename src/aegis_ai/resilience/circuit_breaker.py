@@ -1,3 +1,4 @@
+import logging
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -8,6 +9,8 @@ from typing import Self
 
 from aegis_ai.core.config import Settings
 from aegis_ai.providers.base import ProviderUnavailableError
+
+logger = logging.getLogger(__name__)
 
 
 class CircuitState(StrEnum):
@@ -177,7 +180,18 @@ class CircuitBreaker:
         if self._state is CircuitState.OPEN and self._clock() >= self._opened_until:
             self._change_state(CircuitState.HALF_OPEN)
 
-    def _change_state(self, state: CircuitState) -> None:
+    def _change_state(self, state: CircuitState, cooldown: float = 0.0) -> None:
+        logger.log(
+            logging.WARNING if state is CircuitState.OPEN else logging.INFO,
+            "circuit_state_change",
+            extra={
+                "provider": self.provider_name,
+                "from_state": self._state,
+                "to_state": state,
+                "failure_count": self._failure_count,
+                "cooldown_seconds": round(cooldown, 3),
+            },
+        )
         self._state = state
         self._generation += 1
         self._probes_in_flight = 0
@@ -193,8 +207,9 @@ class CircuitBreaker:
                 self._consecutive_successes += 1
                 if self._consecutive_successes < self.policy.success_threshold:
                     return
-                self._change_state(CircuitState.CLOSED)
             self._failure_count = 0
+            if self._state is CircuitState.HALF_OPEN:
+                self._change_state(CircuitState.CLOSED)
 
     def _on_failure(self, generation: int, retry_after: float | None) -> None:
         with self._lock:
@@ -208,8 +223,9 @@ class CircuitBreaker:
                 or self._failure_count >= self.policy.failure_threshold
                 or self.policy.opens_immediately(retry_after)
             ):
-                self._opened_until = self._clock() + self.policy.cooldown(retry_after)
-                self._change_state(CircuitState.OPEN)
+                cooldown = self.policy.cooldown(retry_after)
+                self._opened_until = self._clock() + cooldown
+                self._change_state(CircuitState.OPEN, cooldown)
 
     def _on_release(self, generation: int) -> None:
         with self._lock:

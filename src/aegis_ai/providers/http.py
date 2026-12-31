@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import math
 import ssl
 import time
@@ -37,6 +38,8 @@ from aegis_ai.schemas import (
 )
 
 END_OF_STREAM = b"[DONE]"
+
+logger = logging.getLogger(__name__)
 
 
 @lru_cache
@@ -233,6 +236,7 @@ class HTTPLLMProvider(BaseLLMProvider):
             yield
         except httpx.PoolTimeout as error:
             # This is a TimeoutException too, but the provider was never contacted.
+            logger.warning("http_pool_exhausted", extra={"provider": self.name})
             raise GatewayOverloadedError(
                 "The gateway has no free connection to a provider", retry_after=1.0
             ) from error
@@ -261,7 +265,11 @@ class HTTPLLMProvider(BaseLLMProvider):
             httpx.codes.SERVICE_UNAVAILABLE,
         ):
             retry_after = parse_retry_after(response.headers.get("Retry-After"))
-            raise ProviderUnavailableError(message, retry_after=retry_after)
+            raise ProviderUnavailableError(
+                message,
+                retry_after=retry_after,
+                rate_limited=response.status_code == httpx.codes.TOO_MANY_REQUESTS,
+            )
         if response.is_server_error:
             raise ProviderUnavailableError(message)
         raise ProviderError(message)

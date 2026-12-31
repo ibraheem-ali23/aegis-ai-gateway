@@ -304,6 +304,9 @@ def test_setup_takes_over_the_loggers_of_the_server(capsys: pytest.CaptureFixtur
         logging.getLogger(name).propagate = False
 
     configure_logging("INFO", "json")
+
+    # The server only writes its access log if this logger has handlers.
+    assert logging.getLogger("uvicorn.access").hasHandlers() is False
     message = "Started server process [%d]"
     logging.getLogger("uvicorn.error").warning(message, 7, extra={"color_message": "\x1b[36m7"})
 

@@ -4,9 +4,11 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI
 from pydantic import BaseModel
+from starlette.types import ASGIApp
 
 from aegis_ai import __version__
 from aegis_ai.api.errors import register_error_handlers
+from aegis_ai.api.middleware import RequestContextMiddleware
 from aegis_ai.api.routes import router
 from aegis_ai.core.config import Settings, get_settings
 from aegis_ai.core.logging import configure_logging
@@ -31,7 +33,17 @@ def health(settings: Annotated[Settings, Depends(get_settings)]) -> HealthRespon
     )
 
 
-def create_app() -> FastAPI:
+class GatewayApp(FastAPI):
+    def build_middleware_stack(self) -> ASGIApp:
+        """Put the request context around all other layers.
+
+        add_middleware would put it inside the layer that answers unexpected errors. Those responses
+        would then have no request ID, and their status would be missing in the logs.
+        """
+        return RequestContextMiddleware(super().build_middleware_stack())
+
+
+def create_app() -> GatewayApp:
     """Create the application with its own circuit breakers, HTTP client, and providers.
 
     All of them live as long as the application, because circuit state and open connections have to
@@ -51,7 +63,7 @@ def create_app() -> FastAPI:
         finally:
             await client.aclose()
 
-    app = FastAPI(title=settings.app_name, version=__version__, lifespan=lifespan)
+    app = GatewayApp(title=settings.app_name, version=__version__, lifespan=lifespan)
     app.state.circuit_breakers = build_circuit_breakers(settings)
     register_error_handlers(app)
     app.include_router(router)

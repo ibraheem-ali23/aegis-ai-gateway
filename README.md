@@ -27,8 +27,9 @@ client <── telemetry <── output guardrails <── retry, fallback, circ
 | Provider selection | Default provider from configuration, or per request with the `X-Aegis-Provider` header | Available |
 | Retry and fallback | Exponential backoff, an ordered chain of providers, and a deadline for the whole request | Available |
 | Circuit breaker | Stop calling a provider that keeps failing until it recovers | Available |
-| Privacy default | No prompt or response text in logs (`LOG_PROMPTS=false`) | Available |
+| Privacy default | No prompt or response text in logs or error messages | Available |
 | Streaming | Server-sent events for `"stream": true`, with fallback until the first chunk | Available |
+| Request tracing and logs | An `X-Request-ID` for every request, and structured logs that carry it | Available |
 | Cost-aware and shadow routing | Send each request to the cheapest suitable model, and compare models on mirrored traffic | Planned |
 | Semantic cache | Reuse responses for equivalent prompts, isolated per tenant | Planned |
 | Reversible PII vault and sovereign routing | Replace PII with placeholders and restore it in the reply, or keep sensitive requests on local models | Planned |
@@ -162,11 +163,12 @@ client.chat.completions.create(
 
 The optional `X-Aegis-Provider` request header pins the request to a registered provider.
 
-These response headers describe how a completion was served:
+These response headers describe how a request was served:
 
 | Header | Value |
 | --- | --- |
-| `X-Aegis-Provider` | The provider that served the request |
+| `X-Request-ID` | The ID of the request, on every response; see [Request IDs and logs](#request-ids-and-logs) |
+| `X-Aegis-Provider` | The provider that served the completion |
 | `X-Aegis-Fallback-Used` | `true` if a fallback provider replaced the default one, otherwise `false` |
 
 `model` accepts a provider's own model name, `auto` for the provider's default, or the tiers `fast`
@@ -310,6 +312,38 @@ Every failed request is answered in the OpenAI format:
 A 503 always has a `Retry-After` header, and a 502 has one if the provider sent it. A stream that has
 already started sends the same error object as its last event. Error messages never contain prompts,
 API keys, or the text of a provider's error.
+
+### Request IDs and logs
+
+Clients can send an `X-Request-ID` of up to 64 letters, digits, dots, underscores, and hyphens. If it is
+missing or has any other form, the gateway creates one. The ID is returned in the `X-Request-ID` header
+and in error objects, and it is part of every log entry about the request.
+
+Logs go to stdout as one JSON object per line (`LOG_FORMAT=json`):
+
+```json
+{"timestamp": "2026-12-31T10:15:30.123Z", "level": "INFO", "logger": "aegis_ai.api.middleware", "event": "http_request_completed", "request_id": "req_1f0c9a7be5d84c62a3b7e019", "method": "POST", "path": "/v1/chat/completions", "status_code": 200, "duration_ms": 1840.52, "model": "gemini-3.6-flash", "stream": true, "provider": "gemini", "fallback_used": true, "attempts": 4, "ttft_ms": 612.3, "stream_outcome": "completed", "prompt_tokens": 9, "completion_tokens": 120, "total_tokens": 129}
+```
+
+| Event | Level | Meaning and fields |
+| --- | --- | --- |
+| `http_request_completed` | `INFO` | The response has ended. Streams are logged at their end, not when they start |
+| `provider_retry` | `WARNING` | `attempt` of `max_attempts` has failed for a `reason` (`timeout`, `unavailable`, or `rate_limited`); the next one follows after `delay_seconds` |
+| `provider_fallback` | `WARNING` | The request moves on `from_provider` `to_provider`; the `reason` can also be `circuit_open` |
+| `circuit_state_change` | `WARNING` when opening, else `INFO` | A circuit goes `from_state` `to_state`, with its `failure_count` and `cooldown_seconds` |
+| `http_pool_exhausted` | `WARNING` | No connection was free for a call to `provider` |
+| `unhandled_exception` | `ERROR` | A bug in the gateway, with the type and origin of the `exception` |
+
+- `provider` is the last one that was called, and `attempts` counts the calls to all providers.
+- `ttft_ms` is the time to the first part of a stream. `stream_outcome` is `completed`, `error`, or
+  `client_disconnected`.
+- Token counts of streams are only known if the client asks for them with `include_usage`.
+- Failed requests have the `error_code` and `error_message` that the client received.
+
+Prompts, replies, query strings, and the text of provider errors are not logged. Exceptions appear
+without their message, because it could quote a prompt. As a second line of defense, fields such as
+`authorization` or `messages` are dropped from every entry, and anything that looks like an API key is
+masked. `http_request_completed` replaces the access log of uvicorn.
 
 ## Tests
 

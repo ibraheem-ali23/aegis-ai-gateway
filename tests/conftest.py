@@ -62,7 +62,7 @@ def error_of(response: httpx.Response) -> dict[str, Any]:
     assert set(body) == {"error"}
     error = body["error"]
     assert set(error) == {"message", "type", "param", "code", "request_id"}
-    assert error.pop("request_id") == response.headers.get("X-Request-ID")
+    assert error.pop("request_id") == response.headers["X-Request-ID"]
     return error
 
 
@@ -77,6 +77,82 @@ def sse(*events: Any) -> bytes:
 def ndjson(*events: Any) -> bytes:
     """Encode one JSON object per line as Ollama does."""
     return b"".join(json.dumps(event).encode() + b"\n" for event in events)
+
+
+def openai_event(delta: dict[str, Any], finish_reason: str | None = None) -> dict[str, Any]:
+    choice = {"index": 0, "delta": delta, "finish_reason": finish_reason}
+    return {"id": "chatcmpl-1", "created": 1700000000, "model": "gpt-4o-mini", "choices": [choice]}
+
+
+STREAMS: dict[str, list[bytes]] = {
+    "openai": [
+        sse(openai_event({"role": "assistant", "content": ""})),
+        sse(openai_event({"content": "From"})),
+        sse(openai_event({"content": " openai"})),
+        sse(openai_event({}, "stop"), b"[DONE]"),
+    ],
+    "gemini": [
+        sse({"candidates": [{"content": {"parts": [{"text": "From"}]}}]}),
+        sse(
+            {"candidates": [{"content": {"parts": [{"text": " gemini"}]}, "finishReason": "STOP"}]}
+        ),
+    ],
+    "ollama": [
+        ndjson({"message": {"content": "From"}, "done": False}),
+        ndjson({"message": {"content": " ollama"}, "done": False}),
+        ndjson({"message": {"content": ""}, "done": True, "done_reason": "stop"}),
+    ],
+}
+# Starts an answer and then keeps the connection open without sending anything.
+HANGING = FakeBody(*STREAMS["openai"][:2], STALL)
+
+
+class Connection:
+    """Client connection as an ASGI server presents it, which can break off at any point."""
+
+    def __init__(self, app: Any, *, breaks: str, spec_version: str = "2.3") -> None:
+        self.app = app
+        self.breaks = breaks
+        self.scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": spec_version},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/chat/completions",
+            "raw_path": b"/v1/chat/completions",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json"), (b"x-aegis-provider", b"openai")],
+        }
+        self.sent: list[dict[str, Any]] = []
+        self.request_was_read = False
+        self.disconnected = asyncio.Event()
+
+    @property
+    def body(self) -> str:
+        return b"".join(message.get("body", b"") for message in self.sent).decode()
+
+    async def run(self) -> None:
+        # A stream that is not cleaned up would hang here instead of failing the test.
+        async with asyncio.timeout(2):
+            await self.app(self.scope, self._receive, self._send)
+
+    async def _receive(self) -> dict[str, Any]:
+        if not self.request_was_read:
+            self.request_was_read = True
+            body = {"stream": True, "messages": [{"role": "user", "content": "Hello"}]}
+            return {"type": "http.request", "body": json.dumps(body).encode()}
+        await self.disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def _send(self, message: dict[str, Any]) -> None:
+        self.sent.append(message)
+        if self.breaks == "while sending the headers" or "From" in self.body:
+            if self.breaks == "with an error":
+                raise OSError("connection lost")
+            self.disconnected.set()
+            if self.breaks != "while waiting for the provider":
+                await asyncio.Event().wait()
 
 
 Outcome = httpx.Response | FakeBody | Exception
@@ -187,6 +263,20 @@ def isolated_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     for field in Settings.model_fields:
         monkeypatch.delenv(field.upper(), raising=False)
     get_settings.cache_clear()
+
+
+LogReader = Callable[[], list[dict[str, Any]]]
+
+
+@pytest.fixture
+def read_logs(capsys: pytest.CaptureFixture[str]) -> LogReader:
+    """Return what the gateway has logged since the last call. Every line has to be JSON."""
+
+    def read() -> list[dict[str, Any]]:
+        entries = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        return [entry for entry in entries if entry["logger"].startswith("aegis_ai")]
+
+    return read
 
 
 @pytest.fixture

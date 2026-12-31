@@ -5,6 +5,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from aegis_ai.api.errors import ErrorResponse
+from aegis_ai.api.middleware import elapsed_ms
 from aegis_ai.api.provider_health import ProvidersHealthResponse, report_provider_health
 from aegis_ai.api.streaming import ChatStreamResponse
 from aegis_ai.core.config import Settings, get_settings
@@ -77,6 +78,7 @@ def _routing_headers(result: ExecutionResult | StreamExecutionResult) -> dict[st
 )
 async def create_chat_completion(
     request: ChatCompletionRequest,
+    http_request: Request,
     response: Response,
     settings: SettingsDep,
     executor: ExecutorDep,
@@ -88,12 +90,16 @@ async def create_chat_completion(
     default provider serves the request and the fallback providers take over if it fails.
     """
     resolved = request.model_copy(update={"model": request.model or settings.default_model})
+    log_context = http_request.state.log_context
+    log_context.update(model=resolved.model, stream=resolved.stream)
     if resolved.stream:
         # This waits for the first chunk, so that earlier errors still get their HTTP status.
-        streamed = await executor.execute_stream(resolved, provider_name)
-        return ChatStreamResponse(streamed.stream, _routing_headers(streamed))
+        streamed = await executor.execute_stream(resolved, provider_name, log_context)
+        log_context["ttft_ms"] = elapsed_ms(http_request.state.started_at)
+        return ChatStreamResponse(streamed.stream, _routing_headers(streamed), log_context)
 
-    result = await executor.execute(resolved, provider_name)
+    result = await executor.execute(resolved, provider_name, log_context)
+    log_context.update(result.response.usage.model_dump(), model=result.response.model)
     response.headers.update(_routing_headers(result))
     return result.response
 

@@ -192,7 +192,8 @@ def configure_logging(level: str, fmt: Literal["json", "text"]) -> None:
     for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
         server_logger = logging.getLogger(name)
         server_logger.handlers.clear()
-        server_logger.propagate = True
+        # The gateway logs every request itself, and without the query string.
+        server_logger.propagate = name != "uvicorn.access"
     # The HTTP client logs the URLs of provider calls and, when debugging, their headers.
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)

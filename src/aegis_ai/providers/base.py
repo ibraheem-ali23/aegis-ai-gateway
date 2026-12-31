@@ -20,11 +20,15 @@ class ProviderUnavailableError(ProviderError):
     """The provider could not be reached or refused to serve the request.
 
     retry_after is the number of seconds the provider asked callers to wait, if it said so.
+    rate_limited tells whether it refused because of too many requests.
     """
 
-    def __init__(self, *args: object, retry_after: float | None = None) -> None:
+    def __init__(
+        self, *args: object, retry_after: float | None = None, rate_limited: bool = False
+    ) -> None:
         super().__init__(*args)
         self.retry_after = retry_after
+        self.rate_limited = rate_limited
 
 
 class GatewayOverloadedError(Exception):

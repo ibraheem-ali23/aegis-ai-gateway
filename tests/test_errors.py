@@ -60,8 +60,7 @@ class Failing(MockLLMProvider):
 def start_failing(start_gateway: GatewayFactory, provider: Failing) -> TestClient:
     client = start_gateway(retry_max_attempts=1)
     client.app.state.provider_registry.register(provider)
-    # Errors that reach the server are part of what these tests check.
-    return TestClient(client.app, raise_server_exceptions=False)
+    return client
 
 
 @pytest.mark.parametrize(
@@ -322,7 +321,7 @@ def test_error_during_a_stream(
     *_, last, rest = response.text.split("\n\n")
     assert rest == ""
     detail = json.loads(last.removeprefix("data: "))["error"]
-    assert detail.pop("request_id") == response.headers.get("X-Request-ID")
+    assert detail.pop("request_id") == response.headers["X-Request-ID"]
     assert detail == error_body
     assert [r.message for r in caplog.records if r.levelno == logging.ERROR] == (
         ["unhandled_exception"] if is_bug else []
