@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from aegis_ai import __version__
 from aegis_ai.api.routes import router
 from aegis_ai.core.config import Settings, get_settings
+from aegis_ai.core.logging import configure_logging
 from aegis_ai.providers import build_provider_registry, create_http_client
 from aegis_ai.resilience import build_circuit_breakers
 
@@ -37,6 +38,7 @@ def create_app() -> FastAPI:
     with the providers on startup and closed on shutdown.
     """
     settings = get_settings()
+    configure_logging(settings.log_level, settings.log_format)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

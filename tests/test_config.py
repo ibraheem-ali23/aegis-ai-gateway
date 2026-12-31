@@ -140,3 +140,24 @@ def test_api_keys_are_hidden_from_repr() -> None:
 
     assert "test-key" not in repr(settings)
     assert "test-key" not in str(settings)
+
+
+def test_logging_defaults() -> None:
+    assert (Settings().log_level, Settings().log_format) == ("INFO", "json")
+
+
+@pytest.mark.parametrize("value", ["debug", " Warning ", "CRITICAL"])
+def test_log_level_is_normalized(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("LOG_LEVEL", value)
+
+    assert Settings().log_level == value.strip().upper()
+
+
+@pytest.mark.parametrize(("name", "value"), [("LOG_LEVEL", "verbose"), ("LOG_FORMAT", "xml")])
+def test_unknown_logging_options_are_rejected(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv(name, value)
+
+    with pytest.raises(ValidationError, match=name.lower()):
+        Settings()

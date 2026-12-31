@@ -1,7 +1,10 @@
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 
 class Settings(BaseSettings):
@@ -13,6 +16,7 @@ class Settings(BaseSettings):
     app_name: str = "aegis-ai-gateway"
     app_env: str = "development"
     log_level: str = "INFO"
+    log_format: Literal["json", "text"] = "json"
     log_prompts: bool = False
 
     default_provider: str = "mock"
@@ -56,6 +60,14 @@ class Settings(BaseSettings):
 
     ollama_base_url: str | None = None
     ollama_default_model: str = "llama3.2"
+
+    @field_validator("log_level")
+    @classmethod
+    def _normalize_log_level(cls, value: str) -> str:
+        level = value.strip().upper()
+        if level not in LOG_LEVELS:
+            raise ValueError(f"must be one of {', '.join(LOG_LEVELS)}")
+        return level
 
     # Limits that depend on each other are checked by field validators. A model validator would put
     # all settings, including the API keys, into its error message.

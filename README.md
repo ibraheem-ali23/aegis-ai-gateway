@@ -71,8 +71,9 @@ to override the defaults.
 | --- | --- | --- |
 | `APP_NAME` | `aegis-ai-gateway` | Service name reported by the API |
 | `APP_ENV` | `development` | Deployment environment |
-| `LOG_LEVEL` | `INFO` | Log verbosity |
-| `LOG_PROMPTS` | `false` | Allow prompt and response text in logs |
+| `LOG_LEVEL` | `INFO` | Least important level to log: `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL` |
+| `LOG_FORMAT` | `json` | `json` for one JSON object per line, or `text` for reading logs during development |
+| `LOG_PROMPTS` | `false` | Reserved for allowing prompt and response text in logs; it has no effect yet, and neither is ever logged |
 | `DEFAULT_PROVIDER` | `mock` | Provider used when a request does not select one |
 | `DEFAULT_MODEL` | `auto` | Model used when a request does not specify one; `auto` selects the provider's default |
 | `PROVIDER_TIMEOUT_SECONDS` | `30.0` | Timeout for a single call to a provider |
