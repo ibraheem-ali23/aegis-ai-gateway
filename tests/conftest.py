@@ -55,6 +55,17 @@ class FakeBody(httpx.AsyncByteStream):
         self.closed = True
 
 
+def error_of(response: httpx.Response) -> dict[str, Any]:
+    """Return the error of a failed request without its ID, after checking the OpenAI format."""
+    assert response.headers["Content-Type"] == "application/json"
+    body = response.json()
+    assert set(body) == {"error"}
+    error = body["error"]
+    assert set(error) == {"message", "type", "param", "code", "request_id"}
+    assert error.pop("request_id") == response.headers.get("X-Request-ID")
+    return error
+
+
 def sse(*events: Any) -> bytes:
     """Encode server-sent events as OpenAI and Gemini do."""
     return b"".join(

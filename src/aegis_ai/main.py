@@ -6,6 +6,7 @@ from fastapi import Depends, FastAPI
 from pydantic import BaseModel
 
 from aegis_ai import __version__
+from aegis_ai.api.errors import register_error_handlers
 from aegis_ai.api.routes import router
 from aegis_ai.core.config import Settings, get_settings
 from aegis_ai.core.logging import configure_logging
@@ -52,6 +53,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title=settings.app_name, version=__version__, lifespan=lifespan)
     app.state.circuit_breakers = build_circuit_breakers(settings)
+    register_error_handlers(app)
     app.include_router(router)
     app.add_api_route("/health", health, methods=["GET"])
     return app

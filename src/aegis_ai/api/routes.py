@@ -1,22 +1,15 @@
-import math
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, Header, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from aegis_ai.api.errors import ErrorResponse
 from aegis_ai.api.provider_health import ProvidersHealthResponse, report_provider_health
 from aegis_ai.api.streaming import ChatStreamResponse
 from aegis_ai.core.config import Settings, get_settings
-from aegis_ai.providers import (
-    GatewayOverloadedError,
-    ProviderError,
-    ProviderNotFoundError,
-    ProviderRegistry,
-    ProviderTimeoutError,
-)
+from aegis_ai.providers import ProviderRegistry
 from aegis_ai.resilience import (
-    CircuitBreakerOpenError,
     CircuitBreakerRegistry,
     ExecutionResult,
     ResilientExecutor,
@@ -28,7 +21,10 @@ from aegis_ai.schemas import ChatCompletionRequest, ChatCompletionResponse
 PROVIDER_HEADER = "X-Aegis-Provider"
 FALLBACK_HEADER = "X-Aegis-Fallback-Used"
 
-router = APIRouter(prefix="/v1")
+router = APIRouter(
+    prefix="/v1",
+    responses={"default": {"model": ErrorResponse, "description": "The request failed"}},
+)
 
 
 class ProvidersResponse(BaseModel):
@@ -59,21 +55,6 @@ def get_executor(
 
 
 ExecutorDep = Annotated[ResilientExecutor, Depends(get_executor)]
-
-
-def _to_http_exception(error: ProviderError | GatewayOverloadedError) -> HTTPException:
-    headers = None
-    if isinstance(error, ProviderNotFoundError):
-        status_code = status.HTTP_404_NOT_FOUND
-    elif isinstance(error, ProviderTimeoutError):
-        status_code = status.HTTP_504_GATEWAY_TIMEOUT
-    elif isinstance(error, CircuitBreakerOpenError | GatewayOverloadedError):
-        status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-        headers = {"Retry-After": str(max(1, math.ceil(error.retry_after)))}
-    else:
-        status_code = status.HTTP_502_BAD_GATEWAY
-    # Without a message, the detail falls back to the standard phrase for the status code.
-    return HTTPException(status_code=status_code, detail=str(error) or None, headers=headers)
 
 
 def _routing_headers(result: ExecutionResult | StreamExecutionResult) -> dict[str, str]:
@@ -107,15 +88,12 @@ async def create_chat_completion(
     default provider serves the request and the fallback providers take over if it fails.
     """
     resolved = request.model_copy(update={"model": request.model or settings.default_model})
-    try:
-        if resolved.stream:
-            # This waits for the first chunk, so that earlier errors still get their HTTP status.
-            streamed = await executor.execute_stream(resolved, provider_name)
-            return ChatStreamResponse(streamed.stream, _routing_headers(streamed))
-        result = await executor.execute(resolved, provider_name)
-    except (ProviderError, GatewayOverloadedError) as error:
-        raise _to_http_exception(error) from error
+    if resolved.stream:
+        # This waits for the first chunk, so that earlier errors still get their HTTP status.
+        streamed = await executor.execute_stream(resolved, provider_name)
+        return ChatStreamResponse(streamed.stream, _routing_headers(streamed))
 
+    result = await executor.execute(resolved, provider_name)
     response.headers.update(_routing_headers(result))
     return result.response
 

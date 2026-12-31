@@ -195,9 +195,8 @@ for chunk in stream:
   request. Errors have their normal HTTP status, and the response headers name the provider.
 - **After the first chunk,** the provider can no longer be replaced. A stream may take longer than the
   request deadline, as long as no pause exceeds `STREAM_CHUNK_TIMEOUT_SECONDS`.
-- **If the reply breaks off,** the last event is `{"error": {"message": ..., "type": "server_error",
-  "code": ...}}`, and `data: [DONE]` is not sent. The code is `provider_timeout`,
-  `provider_unavailable`, or `provider_error`. OpenAI SDKs raise an error in this case.
+- **If the reply breaks off,** the last event is an [error object](#errors), and `data: [DONE]` is not
+  sent. OpenAI SDKs raise an error in this case.
 - **If the client disconnects,** the call to the provider is cancelled.
 
 ### Retries and fallback
@@ -281,14 +280,36 @@ to its entry. Probes take at most 5 seconds and never change a circuit.
 
 ### Errors
 
-| Status | Meaning |
-| --- | --- |
-| 404 | The selected provider is not registered |
-| 502 | The provider failed or rejected the request |
-| 503 | All usable circuits are open, or the gateway has no free connection; `Retry-After` says when to try again |
-| 504 | The provider timed out or the request deadline passed |
+Every failed request is answered in the OpenAI format:
 
-A stream that has already started reports errors [as an event](#streaming) instead.
+```json
+{
+  "error": {
+    "message": "messages.0.content: Input should be a valid string",
+    "type": "invalid_request_error",
+    "param": "messages.0.content",
+    "code": "validation_error",
+    "request_id": "req_1f0c9a7be5d84c62a3b7e019"
+  }
+}
+```
+
+| Status | `type` | `code` | Meaning |
+| --- | --- | --- | --- |
+| 422 | `invalid_request_error` | `validation_error` | The request is invalid; `param` names the first field that is wrong |
+| 404 | `not_found_error` | `provider_not_found` | The selected provider is not registered |
+| 404 | `not_found_error` | `not_found` | There is no such endpoint |
+| 405 | `invalid_request_error` | `method_not_allowed` | The endpoint does not support this method |
+| 502 | `api_error` | `provider_unavailable` | The provider failed, could not be reached, or limits the rate |
+| 502 | `api_error` | `provider_error` | The provider rejected the request or sent an invalid reply |
+| 503 | `service_unavailable_error` | `circuit_breaker_open` | All usable circuits are open |
+| 503 | `service_unavailable_error` | `gateway_overloaded` | The gateway has no free connection |
+| 504 | `timeout_error` | `provider_timeout` | The provider timed out or the request deadline passed |
+| 500 | `server_error` | `internal_server_error` | Unexpected error in the gateway |
+
+A 503 always has a `Retry-After` header, and a 502 has one if the provider sent it. A stream that has
+already started sends the same error object as its last event. Error messages never contain prompts,
+API keys, or the text of a provider's error.
 
 ## Tests
 

@@ -2,7 +2,15 @@ from typing import Any
 
 import httpx
 import pytest
-from conftest import OLLAMA_OK, OPENAI_OK, UNAVAILABLE, FakeTime, GatewayFactory, Upstreams
+from conftest import (
+    OLLAMA_OK,
+    OPENAI_OK,
+    UNAVAILABLE,
+    FakeTime,
+    GatewayFactory,
+    Upstreams,
+    error_of,
+)
 from fastapi.testclient import TestClient
 
 from aegis_ai.core.config import Settings
@@ -158,7 +166,12 @@ def test_exhausted_pool_fails_without_retry_or_fallback(
         response = ask(client, pinned)
         assert response.status_code == 503
         assert response.headers["Retry-After"] == "1"
-        assert response.json() == {"detail": "The gateway has no free connection to a provider"}
+        assert error_of(response) == {
+            "message": "The gateway has no free connection to a provider",
+            "type": "service_unavailable_error",
+            "param": None,
+            "code": "gateway_overloaded",
+        }
         assert "X-Aegis-Provider" not in response.headers
 
     assert upstreams.calls == ["openai"] * 3

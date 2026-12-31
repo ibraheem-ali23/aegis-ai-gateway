@@ -4,7 +4,16 @@ from typing import Any
 
 import httpx
 import pytest
-from conftest import GEMINI_OK, OPENAI_OK, UNAVAILABLE, FakeTime, GatewayFactory, Outcome, Upstreams
+from conftest import (
+    GEMINI_OK,
+    OPENAI_OK,
+    UNAVAILABLE,
+    FakeTime,
+    GatewayFactory,
+    Outcome,
+    Upstreams,
+    error_of,
+)
 from fastapi.testclient import TestClient
 
 Post = Callable[..., httpx.Response]
@@ -90,7 +99,7 @@ def test_pinned_provider_is_retried_after_a_timeout(post: Post, upstreams: Upstr
     response = post(provider="openai")
 
     assert response.status_code == 504
-    assert response.json() == {"detail": "openai did not respond within 30 seconds"}
+    assert error_of(response)["message"] == "openai did not respond within 30 seconds"
     assert upstreams.calls == ["openai"] * 3
 
 
@@ -118,7 +127,7 @@ def test_pinned_provider_never_falls_back(post: Post, upstreams: Upstreams) -> N
     response = post(provider="openai")
 
     assert response.status_code == 502
-    assert response.json() == {"detail": "openai returned HTTP 503"}
+    assert error_of(response)["message"] == "openai returned HTTP 503"
     assert upstreams.calls == ["openai"] * 3
 
 
@@ -138,7 +147,7 @@ def test_rejected_request_is_not_repeated(
     response = post()
 
     assert response.status_code == 502
-    assert response.json() == {"detail": f"openai returned HTTP {status_code}"}
+    assert error_of(response)["message"] == f"openai returned HTTP {status_code}"
     assert upstreams.calls == ["openai"]
 
 
@@ -149,7 +158,7 @@ def test_total_outage_returns_a_clean_error(post: Post, upstreams: Upstreams) ->
     response = post(fallback_providers="mock,gemini,ollama")
 
     assert response.status_code == 502
-    assert response.json() == {"detail": "ollama returned HTTP 503"}
+    assert error_of(response)["message"] == "ollama returned HTTP 503"
     assert "X-Aegis-Provider" not in response.headers
     assert "X-Aegis-Fallback-Used" not in response.headers
     assert upstreams.calls == ["openai"] * 3 + ["gemini"] * 3 + ["ollama"] * 3
@@ -164,9 +173,9 @@ def test_deadline_returns_gateway_timeout(
     response = post(request_total_deadline_seconds=30)
 
     assert response.status_code == 504
-    assert response.json() == {
-        "detail": "No time left to retry before the request deadline: ollama returned HTTP 429"
-    }
+    assert error_of(response)["message"] == (
+        "No time left to retry before the request deadline: ollama returned HTTP 429"
+    )
     assert upstreams.calls == ["openai", "openai", "gemini", "ollama"]
     assert fake_time.sleeps == [20.0]
 
@@ -206,7 +215,7 @@ def test_local_outage_stays_local_unless_cloud_fallback_is_allowed(
 
     blocked = ask(start_gateway(default_provider="ollama"))
     assert blocked.status_code == 502
-    assert blocked.json() == {"detail": "ollama returned HTTP 503"}
+    assert error_of(blocked)["message"] == "ollama returned HTTP 503"
     assert set(upstreams.calls) == {"ollama"}
 
     allowed = ask(start_gateway(default_provider="ollama", allow_cloud_fallback_from_local=True))
@@ -226,7 +235,7 @@ def test_open_circuit_returns_service_unavailable(
     assert response.status_code == 503
     # 20.5 seconds are left, and rounding down would send the client back too early.
     assert response.headers["Retry-After"] == "21"
-    assert response.json() == {"detail": "openai is temporarily disabled by its circuit breaker"}
+    assert error_of(response)["message"] == "openai is temporarily disabled by its circuit breaker"
     assert "X-Aegis-Provider" not in response.headers
     assert upstreams.calls == ["openai"]
 
@@ -256,6 +265,7 @@ def test_total_outage_reports_the_shortest_cooldown(
     first, second = ask(client), ask(client)
 
     assert first.status_code == 502
-    assert "Retry-After" not in first.headers
+    # The last provider that failed asked for this pause.
+    assert first.headers["Retry-After"] == "60"
     assert (second.status_code, second.headers["Retry-After"]) == (503, "45")
     assert upstreams.calls == ["openai", "gemini", "ollama"]

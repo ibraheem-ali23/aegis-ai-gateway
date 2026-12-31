@@ -2,6 +2,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from conftest import error_of
 from fastapi.testclient import TestClient
 
 from aegis_ai.core.config import Settings, get_settings
@@ -110,28 +111,44 @@ def test_chat_completion_uses_default_model_when_omitted(client: TestClient) -> 
 
 
 @pytest.mark.parametrize(
-    ("payload", "location"),
+    ("payload", "param", "message"),
     [
-        pytest.param({"messages": []}, ["messages"], id="empty-messages"),
         pytest.param(
-            {"messages": [{"role": "user", "content": ""}]}, ["messages", 0], id="empty-content"
+            {"messages": []},
+            "messages",
+            "List should have at least 1 item after validation, not 0",
+            id="empty-messages",
         ),
         pytest.param(
-            {"messages": MESSAGES, "temperature": 3.0}, ["temperature"], id="invalid-temperature"
+            {"messages": [{"role": "user", "content": ""}]},
+            "messages.0",
+            "content must not be empty",
+            id="empty-content",
+        ),
+        pytest.param(
+            {"messages": MESSAGES, "temperature": 3.0},
+            "temperature",
+            "Input should be less than or equal to 2",
+            id="invalid-temperature",
         ),
     ],
 )
 def test_chat_completion_rejects_invalid_request(
-    client: TestClient, payload: dict[str, Any], location: list[str | int]
+    client: TestClient, payload: dict[str, Any], param: str, message: str
 ) -> None:
     response = client.post(CHAT_URL, json=payload)
 
     assert response.status_code == 422
-    assert [error["loc"] for error in response.json()["detail"]] == [["body", *location]]
+    assert error_of(response) == {
+        "message": f"{param}: {message}",
+        "type": "invalid_request_error",
+        "param": param,
+        "code": "validation_error",
+    }
 
 
 @pytest.mark.parametrize(
-    ("error", "status_code", "detail"),
+    ("error", "status_code", "message"),
     [
         pytest.param(ProviderUnavailableError("down"), 502, "down", id="unavailable"),
         pytest.param(ProviderError("broken"), 502, "broken", id="generic"),
@@ -141,14 +158,14 @@ def test_chat_completion_rejects_invalid_request(
     ],
 )
 def test_chat_completion_maps_provider_errors(
-    client: TestClient, error: ProviderError, status_code: int, detail: str
+    client: TestClient, error: ProviderError, status_code: int, message: str
 ) -> None:
     use_providers(client, MockLLMProvider(fail_with=error))
 
     response = client.post(CHAT_URL, json={"messages": MESSAGES})
 
     assert response.status_code == status_code
-    assert response.json() == {"detail": detail}
+    assert error_of(response)["message"] == message
     assert "X-Aegis-Fallback-Used" not in response.headers
 
 
@@ -158,7 +175,7 @@ def test_chat_completion_with_unregistered_default_provider(client: TestClient) 
     response = client.post(CHAT_URL, json={"messages": MESSAGES})
 
     assert response.status_code == 404
-    assert response.json() == {"detail": "Provider 'missing' is not registered"}
+    assert error_of(response)["message"] == "Provider 'missing' is not registered"
 
 
 def test_list_providers(client: TestClient) -> None:
@@ -256,7 +273,7 @@ def test_provider_header_with_unregistered_provider(client: TestClient, provider
     )
 
     assert response.status_code == 404
-    assert response.json() == {"detail": f"Provider '{provider}' is not registered"}
+    assert error_of(response)["message"] == f"Provider '{provider}' is not registered"
 
 
 def test_empty_provider_reply_is_returned(client: TestClient) -> None:

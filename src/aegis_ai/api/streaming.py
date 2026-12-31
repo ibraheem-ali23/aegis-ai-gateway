@@ -1,10 +1,10 @@
-import json
 from collections.abc import AsyncIterator, Mapping
 
 from fastapi.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
-from aegis_ai.providers import ProviderError, ProviderTimeoutError, ProviderUnavailableError
+from aegis_ai.api.errors import ErrorResponse, describe_error, log_unexpected_error
+from aegis_ai.providers import ProviderError
 from aegis_ai.resilience import CommittedStream
 
 STREAM_HEADERS = {
@@ -37,24 +37,16 @@ async def _encode_events(stream: CommittedStream) -> AsyncIterator[str]:
     try:
         async for chunk in stream:
             yield _event(chunk.model_dump_json(exclude_none=True))
-    except ProviderError as error:
+    except Exception as error:
         # The status code has been sent already. Without the end marker, clients can tell that the
         # reply is not complete.
-        yield _event(json.dumps({"error": _describe(error)}))
+        if not isinstance(error, ProviderError):
+            log_unexpected_error(error)
+        _, detail = describe_error(error)
+        yield _event(ErrorResponse(error=detail).model_dump_json())
     else:
         yield _event("[DONE]")
 
 
 def _event(data: str) -> str:
     return f"data: {data}\n\n"
-
-
-def _describe(error: ProviderError) -> dict[str, str]:
-    if isinstance(error, ProviderTimeoutError):
-        code = "provider_timeout"
-    elif isinstance(error, ProviderUnavailableError):
-        code = "provider_unavailable"
-    else:
-        code = "provider_error"
-    message = str(error) or "The provider failed during the stream"
-    return {"message": message, "type": "server_error", "code": code}

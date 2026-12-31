@@ -13,6 +13,7 @@ from conftest import (
     GatewayFactory,
     Outcome,
     Upstreams,
+    error_of,
     ndjson,
     sse,
 )
@@ -236,8 +237,9 @@ def test_errors_before_the_first_chunk_are_the_same_as_without_streaming(
     normal = ask(start_gateway(), provider, stream=False)
 
     assert streamed.status_code == status
-    assert streamed.json() == normal.json()
-    assert dict(streamed.headers) == dict(normal.headers)
+    assert error_of(streamed) == error_of(normal)
+    assert set(streamed.headers) == set(normal.headers)
+    assert streamed.headers.get("Retry-After") == normal.headers.get("Retry-After")
     assert "X-Aegis-Provider" not in streamed.headers
 
 
@@ -257,23 +259,25 @@ def test_open_circuit_returns_service_unavailable(
 
 
 @pytest.mark.parametrize(
-    ("ending", "code", "message", "failures"),
+    ("ending", "error_type", "code", "message", "failures"),
     [
         (
             httpx.RemoteProtocolError(SECRET),
+            "api_error",
             "provider_unavailable",
             "openai dropped the connection",
             1,
         ),
-        (STALL, "provider_timeout", "openai sent no data for 0.01 seconds", 1),
-        (b"", "provider_unavailable", "openai ended the stream too early", 1),
+        (STALL, "timeout_error", "provider_timeout", "openai sent no data for 0.01 seconds", 1),
+        (b"", "api_error", "provider_unavailable", "openai ended the stream too early", 1),
         (
             sse({"error": {"message": SECRET}}),
+            "api_error",
             "provider_unavailable",
             "openai reported an error during the stream",
             1,
         ),
-        (sse([SECRET]), "provider_error", "openai returned a malformed response", 0),
+        (sse([SECRET]), "api_error", "provider_error", "openai returned a malformed response", 0),
     ],
     ids=["dropped", "stalled", "cut-off", "error-event", "malformed"],
 )
@@ -281,6 +285,7 @@ def test_failure_during_the_stream_ends_with_an_error_event(
     start_gateway: GatewayFactory,
     upstreams: Upstreams,
     ending: Any,
+    error_type: str,
     code: str,
     message: str,
     failures: int,
@@ -293,7 +298,15 @@ def test_failure_during_the_stream_ends_with_an_error_event(
     assert response.headers["X-Aegis-Provider"] == "openai"
     *chunks, error = events(response)
     assert text(chunks) == "From"
-    assert error == {"error": {"message": message, "type": "server_error", "code": code}}
+    assert error == {
+        "error": {
+            "message": message,
+            "type": error_type,
+            "param": None,
+            "code": code,
+            "request_id": response.headers.get("X-Request-ID"),
+        }
+    }
     assert "[DONE]" not in response.text
     assert not any(secret in response.text for secret in (SECRET, PROMPT, "test-key"))
     # The reply has already started, so nobody else can take over.
@@ -318,7 +331,7 @@ def test_error_event_always_has_a_message(start_gateway: GatewayFactory) -> None
 
     error = events(ask(client, "silent"))[-1]
 
-    assert error["error"]["message"] == "The provider failed during the stream"
+    assert error["error"]["message"] == "Bad Gateway"
 
 
 class Connection:
