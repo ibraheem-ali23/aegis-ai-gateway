@@ -4,6 +4,8 @@ from typing import Literal
 from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from aegis_ai.pricing.catalog import parse_pricing_overrides
+
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 
@@ -61,6 +63,9 @@ class Settings(BaseSettings):
     ollama_base_url: str | None = None
     ollama_default_model: str = "llama3.2"
 
+    # JSON object of model names and their prices, which replace or extend the built-in ones.
+    pricing_overrides_json: str | None = None
+
     @field_validator("log_level")
     @classmethod
     def _normalize_log_level(cls, value: str) -> str:
@@ -85,6 +90,13 @@ class Settings(BaseSettings):
         recovery_timeout = info.data.get("circuit_breaker_recovery_timeout_seconds")
         if recovery_timeout is not None and value < recovery_timeout:
             raise ValueError("must not be lower than CIRCUIT_BREAKER_RECOVERY_TIMEOUT_SECONDS")
+        return value
+
+    @field_validator("pricing_overrides_json")
+    @classmethod
+    def _check_pricing_overrides(cls, value: str | None) -> str | None:
+        if value is not None:
+            parse_pricing_overrides(value)
         return value
 
     @property

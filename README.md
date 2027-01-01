@@ -102,6 +102,7 @@ to override the defaults.
 | `GEMINI_DEFAULT_MODEL` | `gemini-3.6-flash` | |
 | `OLLAMA_BASE_URL` | | Enables `ollama`, for example `http://localhost:11434` |
 | `OLLAMA_DEFAULT_MODEL` | `llama3.2` | Must be pulled on the Ollama host |
+| `PRICING_OVERRIDES_JSON` | | Prices that replace or extend the built-in ones |
 
 The gateway does not authenticate clients yet, so keep it on a private network once a provider key is
 configured.

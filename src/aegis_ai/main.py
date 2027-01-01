@@ -12,6 +12,7 @@ from aegis_ai.api.middleware import RequestContextMiddleware
 from aegis_ai.api.routes import router
 from aegis_ai.core.config import Settings, get_settings
 from aegis_ai.core.logging import configure_logging
+from aegis_ai.pricing import PricingCatalog
 from aegis_ai.providers import build_provider_registry, create_http_client
 from aegis_ai.resilience import build_circuit_breakers
 
@@ -65,6 +66,7 @@ def create_app() -> GatewayApp:
 
     app = GatewayApp(title=settings.app_name, version=__version__, lifespan=lifespan)
     app.state.circuit_breakers = build_circuit_breakers(settings)
+    app.state.pricing_catalog = PricingCatalog.from_json(settings.pricing_overrides_json)
     register_error_handlers(app)
     app.include_router(router)
     app.add_api_route("/health", health, methods=["GET"])
