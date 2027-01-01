@@ -15,7 +15,7 @@ from aegis_ai.schemas import (
     ToolCall,
     ToolCallDelta,
     ToolCallFunctionDelta,
-    UsageInfo,
+    Usage,
 )
 
 MAX_DRAIN_SECONDS = 1.0
@@ -52,16 +52,11 @@ class ChunkBuilder:
     def finish(self, reason: str) -> ChatCompletionChunk:
         return self._delta(ChunkDelta(), "tool_calls" if self._tool_calls else reason)
 
-    def usage(self, prompt_tokens: int, completion_tokens: int) -> ChatCompletionChunk:
-        usage = UsageInfo(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens,
-        )
+    def usage(self, usage: Usage) -> ChatCompletionChunk:
         return self.build([], usage)
 
     def build(
-        self, choices: list[ChatCompletionChunkChoice], usage: UsageInfo | None = None
+        self, choices: list[ChatCompletionChunkChoice], usage: Usage | None = None
     ) -> ChatCompletionChunk:
         return ChatCompletionChunk(
             id=self.id, created=self.created, model=self.model, choices=choices, usage=usage
@@ -72,16 +67,19 @@ class ChunkBuilder:
 
 
 class StreamTranslator(ABC):
-    """Translates the events of one streamed reply into chunks."""
+    """Translates the events of one streamed reply into chunks.
+
+    Token counts are always included if the provider reports them, since the gateway needs them even
+    when the client has not asked for them.
+    """
 
     # The provider said that the reply ends here, so nothing after this event matters.
     done = False
     # The provider said why the reply ended. A stream that stops without this was cut off.
     complete = False
 
-    def __init__(self, model: str, *, include_usage: bool) -> None:
+    def __init__(self, model: str) -> None:
         self._chunks = ChunkBuilder(model)
-        self._include_usage = include_usage
         self._started = False
 
     @abstractmethod

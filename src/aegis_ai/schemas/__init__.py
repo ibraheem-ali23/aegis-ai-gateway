@@ -6,13 +6,14 @@ from aegis_ai.schemas.chat import (
     ChatCompletionResponse,
     ChatMessage,
     ChunkDelta,
+    PromptTokensDetails,
     ResponseMessage,
     StreamOptions,
     ToolCall,
     ToolCallDelta,
     ToolCallFunctionDelta,
     ToolFunctionCall,
-    UsageInfo,
+    Usage,
 )
 
 __all__ = [
@@ -23,11 +24,12 @@ __all__ = [
     "ChatCompletionResponse",
     "ChatMessage",
     "ChunkDelta",
+    "PromptTokensDetails",
     "ResponseMessage",
     "StreamOptions",
     "ToolCall",
     "ToolCallDelta",
     "ToolCallFunctionDelta",
     "ToolFunctionCall",
-    "UsageInfo",
+    "Usage",
 ]

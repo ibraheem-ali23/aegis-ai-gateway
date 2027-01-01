@@ -52,7 +52,7 @@ class Settings(BaseSettings):
     # API keys are left out of repr so they cannot leak through logs or tracebacks.
     openai_api_key: str | None = Field(default=None, repr=False)
     openai_base_url: str = "https://api.openai.com/v1"
-    openai_default_model: str = "gpt-4o-mini"
+    openai_default_model: str = "gpt-6-luna"
 
     gemini_api_key: str | None = Field(default=None, repr=False)
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"

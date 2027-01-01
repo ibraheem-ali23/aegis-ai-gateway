@@ -96,7 +96,7 @@ to override the defaults.
 | `CIRCUIT_BREAKER_SUCCESS_THRESHOLD` | `1` | Test requests that must succeed in a row before the provider is used normally again |
 | `OPENAI_API_KEY` | | Enables `openai` |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Any server with an OpenAI-compatible API |
-| `OPENAI_DEFAULT_MODEL` | `gpt-4o-mini` | |
+| `OPENAI_DEFAULT_MODEL` | `gpt-6-luna` | |
 | `GEMINI_API_KEY` | | Enables `gemini` |
 | `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta` | |
 | `GEMINI_DEFAULT_MODEL` | `gemini-3.6-flash` | |
@@ -174,6 +174,22 @@ These response headers describe how a request was served:
 `model` accepts a provider's own model name, `auto` for the provider's default, or the tiers `fast`
 and `flagship`. A model of another vendor is translated to the closest equivalent, so the same request
 works with every provider. The `model` field of the response names the model that answered.
+
+| Tier | `openai` | `gemini` | `ollama` |
+| --- | --- | --- | --- |
+| `fast` | `gpt-6-luna` | `gemini-3.6-flash` | The configured default |
+| `flagship` | `gpt-6.2-sol` | `gemini-4-carbon` | The configured default |
+
+- **Retired models:** OpenAI shuts down `gpt-4o`, `gpt-4o-mini`, `gpt-4.1`, and `gpt-4.1-mini` on
+  2027-01-14. Requests for them, or for their dated snapshots, are served by the current model of the same
+  tier. A default model from the configuration is used as it is.
+- **Length limit:** `max_completion_tokens` and the older `max_tokens` work with every provider. If both
+  are sent, `max_completion_tokens` counts. For models that reason, the limit includes the tokens that
+  they spend on reasoning.
+- **Reasoning:** `reasoning_effort` is passed on to OpenAI and ignored by other providers. `gpt-6-luna` can
+  only call tools without reasoning, so requests with tools use `none` unless they set an effort.
+- **Token counts:** `usage` is left out if the provider does not report it.
+  `usage.prompt_tokens_details.cached_tokens` is the part of the prompt that the provider had cached.
 
 ### Streaming
 
@@ -322,7 +338,7 @@ and in error objects, and it is part of every log entry about the request.
 Logs go to stdout as one JSON object per line (`LOG_FORMAT=json`):
 
 ```json
-{"timestamp": "2026-12-31T10:15:30.123Z", "level": "INFO", "logger": "aegis_ai.api.middleware", "event": "http_request_completed", "request_id": "req_1f0c9a7be5d84c62a3b7e019", "method": "POST", "path": "/v1/chat/completions", "status_code": 200, "duration_ms": 1840.52, "model": "gemini-3.6-flash", "stream": true, "provider": "gemini", "fallback_used": true, "attempts": 4, "ttft_ms": 612.3, "stream_outcome": "completed", "prompt_tokens": 9, "completion_tokens": 120, "total_tokens": 129}
+{"timestamp": "2026-12-31T10:15:30.123Z", "level": "INFO", "logger": "aegis_ai.api.middleware", "event": "http_request_completed", "request_id": "req_1f0c9a7be5d84c62a3b7e019", "method": "POST", "path": "/v1/chat/completions", "status_code": 200, "duration_ms": 1840.52, "model": "gemini-3.6-flash", "stream": true, "provider": "gemini", "fallback_used": true, "attempts": 4, "ttft_ms": 612.3, "stream_outcome": "completed", "prompt_tokens": 9, "completion_tokens": 120, "total_tokens": 129, "cached_tokens": 0}
 ```
 
 | Event | Level | Meaning and fields |
@@ -337,7 +353,8 @@ Logs go to stdout as one JSON object per line (`LOG_FORMAT=json`):
 - `provider` is the last one that was called, and `attempts` counts the calls to all providers.
 - `ttft_ms` is the time to the first part of a stream. `stream_outcome` is `completed`, `error`, or
   `client_disconnected`.
-- Token counts of streams are only known if the client asks for them with `include_usage`.
+- Token counts are also logged for streams whose client has not asked for them. They are missing if the
+  provider does not report them, or if the stream ends early.
 - Failed requests have the `error_code` and `error_message` that the client received.
 
 Prompts, replies, query strings, and the text of provider errors are not logged. Exceptions appear

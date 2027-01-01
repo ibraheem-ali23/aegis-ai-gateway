@@ -1,8 +1,10 @@
+import re
 import time
 from typing import Any
 
 import httpx
 
+from aegis_ai.core.model_names import strip_snapshot_date
 from aegis_ai.providers.http import HTTPLLMProvider, new_id
 from aegis_ai.providers.streaming import StreamTranslator
 from aegis_ai.schemas import (
@@ -12,10 +14,17 @@ from aegis_ai.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     ChunkDelta,
+    PromptTokensDetails,
     ResponseMessage,
     ToolCallDelta,
-    UsageInfo,
+    Usage,
 )
+
+_OFFICIAL_API = re.compile(r"https?://([\w-]+\.)?api\.openai\.com([:/]|$)", re.IGNORECASE)
+# These models reject max_tokens, wherever they are served.
+_REASONING_MODEL = re.compile(r"(ft:)?(gpt-[5-9]|o[1-9])([-.:]|$)")
+# This model only calls tools in chat completions if it does not reason.
+_TOOLS_WITHOUT_REASONING = "gpt-6-luna"
 
 
 class OpenAIStreamTranslator(StreamTranslator):
@@ -26,17 +35,19 @@ class OpenAIStreamTranslator(StreamTranslator):
             _parse_chunk_choice(index, choice)
             for index, choice in enumerate(event.get("choices") or [])
         ]
-        usage = event.get("usage") if self._include_usage else None
-        if not choices and not usage:
-            # Clients expect a choice in every chunk except the one with the usage.
+        usage = _parse_usage(event.get("usage"))
+        if not choices and not (usage and self._started):
+            # Clients expect a choice in every chunk except the one with the usage, which does not
+            # count as a reply on its own.
             return []
+        self._started = True
         if any(choice.finish_reason for choice in choices):
             self.complete = True
 
         self._chunks.id = event.get("id") or self._chunks.id
         self._chunks.created = event.get("created") or self._chunks.created
         self._chunks.model = event.get("model") or self._chunks.model
-        return [self._chunks.build(choices, _parse_usage(usage) if usage else None)]
+        return [self._chunks.build(choices, usage)]
 
 
 class OpenAIProvider(HTTPLLMProvider):
@@ -64,6 +75,7 @@ class OpenAIProvider(HTTPLLMProvider):
             client=client,
         )
         self._api_key = api_key
+        self._is_official_api = _OFFICIAL_API.match(base_url) is not None
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._api_key}"}
@@ -80,7 +92,8 @@ class OpenAIProvider(HTTPLLMProvider):
         ]
         optional = {
             "temperature": request.temperature,
-            "max_tokens": request.max_tokens,
+            self._limit_field(request, model): request.token_limit,
+            "reasoning_effort": self._reasoning_effort(request, model),
             "tools": request.tools,
             "tool_choice": request.tool_choice,
             "response_format": request.response_format,
@@ -95,10 +108,28 @@ class OpenAIProvider(HTTPLLMProvider):
         self, request: ChatCompletionRequest, model: str
     ) -> tuple[str, dict[str, Any]]:
         path, payload = self._build_request(request, model)
-        payload["stream"] = True
-        if request.stream_options and request.stream_options.include_usage:
-            payload["stream_options"] = {"include_usage": True}
-        return path, payload
+        # The gateway needs the token counts even if the client has not asked for them.
+        return path, {**payload, "stream": True, "stream_options": {"include_usage": True}}
+
+    def _limit_field(self, request: ChatCompletionRequest, model: str) -> str:
+        """Return the field for the length limit.
+
+        OpenAI has deprecated max_tokens, but other servers may not know anything else. They get the
+        new field only if the client uses it, or if the model is one that needs it.
+        """
+        if (
+            request.max_completion_tokens is not None
+            or self._is_official_api
+            or _REASONING_MODEL.match(model)
+        ):
+            return "max_completion_tokens"
+        return "max_tokens"
+
+    def _reasoning_effort(self, request: ChatCompletionRequest, model: str) -> str | None:
+        if request.reasoning_effort is None and request.tools:
+            if strip_snapshot_date(model) == _TOOLS_WITHOUT_REASONING:
+                return "none"
+        return request.reasoning_effort
 
     def _parse_response(self, body: dict[str, Any], model: str) -> ChatCompletionResponse:
         if not body["choices"]:
@@ -124,17 +155,25 @@ class OpenAIProvider(HTTPLLMProvider):
             model=body.get("model") or model,
             provider=self.name,
             choices=choices,
-            usage=_parse_usage(body.get("usage") or {}),
+            usage=_parse_usage(body.get("usage")),
         )
 
 
-def _parse_usage(usage: dict[str, Any]) -> UsageInfo:
-    prompt_tokens = usage.get("prompt_tokens") or 0
-    completion_tokens = usage.get("completion_tokens") or 0
-    return UsageInfo(
+def _parse_usage(usage: dict[str, Any] | None) -> Usage | None:
+    """Return the token counts, or None if one is missing, because half of them cannot be priced."""
+    usage = usage or {}
+    prompt_tokens, completion_tokens = usage.get("prompt_tokens"), usage.get("completion_tokens")
+    if prompt_tokens is None or completion_tokens is None:
+        return None
+    details = usage.get("prompt_tokens_details") or {}
+    cached_tokens = details.get("cached_tokens")
+    return Usage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=usage.get("total_tokens") or prompt_tokens + completion_tokens,
+        prompt_tokens_details=(
+            None if cached_tokens is None else PromptTokensDetails(cached_tokens=cached_tokens)
+        ),
     )
 
 

@@ -60,7 +60,7 @@ TOOL_CONVERSATION = [
 OPENAI_REPLY = {
     "id": "chatcmpl-upstream",
     "created": 1700000000,
-    "model": "gpt-4o-mini-2024-07-18",
+    "model": "gpt-6-luna-2026-10-01",
     "choices": [
         {"index": 0, "message": {"role": "assistant", "content": "Hi!"}, "finish_reason": "stop"}
     ],
@@ -115,11 +115,11 @@ class Upstream:
         return json.loads(self.requests[-1].content)
 
 
-def openai(upstream: Upstream) -> OpenAIProvider:
+def openai(upstream: Upstream, base_url: str = "https://openai.test/v1/") -> OpenAIProvider:
     return OpenAIProvider(
         api_key=API_KEY,
-        base_url="https://openai.test/v1/",
-        default_model="gpt-4o-mini",
+        base_url=base_url,
+        default_model="gpt-6-luna",
         client=httpx.AsyncClient(transport=httpx.MockTransport(upstream)),
     )
 
@@ -160,7 +160,7 @@ def test_only_ollama_is_local() -> None:
 @pytest.mark.parametrize(
     ("build", "reply", "model"),
     [
-        (openai, OPENAI_REPLY, "gpt-4o-mini-2024-07-18"),
+        (openai, OPENAI_REPLY, "gpt-6-luna-2026-10-01"),
         (ollama, OLLAMA_REPLY, "llama3.2"),
         (gemini, GEMINI_REPLY, "gemini-3.6-flash"),
     ],
@@ -177,7 +177,7 @@ async def test_reply_is_translated(build: ProviderFactory, reply: dict, model: s
     assert response.choices[0].message.content == "Hi!"
     assert response.choices[0].message.tool_calls is None
     assert response.choices[0].finish_reason == "stop"
-    assert response.usage.model_dump() == {
+    assert response.usage.model_dump(exclude_none=True) == {
         "prompt_tokens": 9,
         "completion_tokens": 3,
         "total_tokens": 12,
@@ -222,7 +222,7 @@ async def test_openai_minimal_request() -> None:
     assert str(request.url) == "https://openai.test/v1/chat/completions"
     assert request.headers["Authorization"] == f"Bearer {API_KEY}"
     assert upstream.payload == {
-        "model": "gpt-4o-mini",
+        "model": "gpt-6-luna",
         "messages": [{"role": "user", "content": "Hello"}],
     }
 
@@ -231,7 +231,8 @@ async def test_openai_forwards_optional_fields() -> None:
     upstream = Upstream(OPENAI_REPLY)
     options = {
         "temperature": 0.1,
-        "max_tokens": 50,
+        "max_completion_tokens": 50,
+        "reasoning_effort": "low",
         "tools": [WEATHER_TOOL],
         "tool_choice": "required",
         "response_format": {"type": "json_object"},
@@ -240,10 +241,194 @@ async def test_openai_forwards_optional_fields() -> None:
     await openai(upstream).complete(make_request(model="gemini-4-carbon", **options))
 
     assert upstream.payload == {
-        "model": "gpt-4o",
+        "model": "gpt-6.2-sol",
         "messages": [{"role": "user", "content": "Hello"}],
         **options,
     }
+
+
+OFFICIAL = "https://api.openai.com/v1"
+CUSTOM = "https://llm.example.com/v1"
+OLD, NEW, BOTH = (
+    {"max_tokens": 50},
+    {"max_completion_tokens": 50},
+    {"max_tokens": 9, "max_completion_tokens": 50},
+)
+
+
+@pytest.mark.parametrize(
+    ("base_url", "model", "sent", "expected"),
+    [
+        # OpenAI has deprecated max_tokens for all models.
+        (OFFICIAL, "gpt-6-luna", OLD, NEW),
+        (OFFICIAL, "gpt-3.5-turbo", OLD, NEW),
+        ("https://eu.api.openai.com/v1/", "gpt-3.5-turbo", OLD, NEW),
+        ("https://API.OpenAI.com", "gpt-3.5-turbo", OLD, NEW),
+        # Other servers get the field that the client has used.
+        (CUSTOM, "my-model", OLD, OLD),
+        (CUSTOM, "my-model", NEW, NEW),
+        (CUSTOM, "my-model", BOTH, NEW),
+        ("https://api.openai.com.example.com/v1", "my-model", OLD, OLD),
+        ("https://proxy.example.com/api.openai.com/v1", "my-model", OLD, OLD),
+        # These models do not accept max_tokens anywhere.
+        (CUSTOM, "gpt-6-luna", OLD, NEW),
+        (CUSTOM, "gpt-6.2-sol-2026-11-05", OLD, NEW),
+        (CUSTOM, "gpt-5", OLD, NEW),
+        (CUSTOM, "o3-mini", OLD, NEW),
+        (CUSTOM, "ft:gpt-5.4-mini:acme::1", OLD, NEW),
+        (CUSTOM, "gpt-35-turbo", OLD, OLD),
+        (CUSTOM, "gpt-50b", OLD, OLD),
+        (CUSTOM, "o1x-custom", OLD, OLD),
+        (OFFICIAL, "gpt-6-luna", {}, {}),
+    ],
+)
+async def test_openai_token_limit_field(
+    base_url: str, model: str, sent: dict[str, int], expected: dict[str, int]
+) -> None:
+    upstream = Upstream(OPENAI_REPLY)
+
+    await openai(upstream, base_url).complete(make_request(model=model, **sent))
+
+    limits = {key: value for key, value in upstream.payload.items() if key.startswith("max_")}
+    assert limits == expected
+    assert upstream.payload["model"] == model
+
+
+@pytest.mark.parametrize(
+    ("model", "options", "expected"),
+    [
+        ("gpt-6-luna", {"tools": [WEATHER_TOOL]}, "none"),
+        ("gpt-6-luna-2026-10-01", {"tools": [WEATHER_TOOL]}, "none"),
+        ("fast", {"tools": [WEATHER_TOOL]}, "none"),
+        ("gpt-6-luna", {"tools": [WEATHER_TOOL], "reasoning_effort": "high"}, "high"),
+        ("gpt-6-luna", {"reasoning_effort": "minimal"}, "minimal"),
+        ("gpt-6-luna", {"tools": []}, None),
+        ("gpt-6-luna", {}, None),
+        # Other models either reject "none" or do not need it.
+        ("gpt-6.2-sol", {"tools": [WEATHER_TOOL]}, None),
+        ("gpt-6-luna-pro", {"tools": [WEATHER_TOOL]}, None),
+        ("my-model", {"reasoning_effort": "low"}, "low"),
+    ],
+)
+async def test_openai_reasoning_effort(model: str, options: dict, expected: str | None) -> None:
+    upstream = Upstream(OPENAI_REPLY)
+
+    await openai(upstream).complete(make_request(model=model, **options))
+
+    assert upstream.payload.get("reasoning_effort") == expected
+    assert ("reasoning_effort" in upstream.payload) is (expected is not None)
+
+
+@pytest.mark.parametrize("sent", [OLD, NEW, BOTH])
+async def test_other_providers_accept_both_token_limits(sent: dict[str, int]) -> None:
+    upstream = Upstream(GEMINI_REPLY)
+    await gemini(upstream).complete(make_request(reasoning_effort="low", **sent))
+    assert upstream.payload["generationConfig"] == {"maxOutputTokens": 50}
+
+    upstream = Upstream(OLLAMA_REPLY)
+    await ollama(upstream).complete(make_request(reasoning_effort="low", **sent))
+    assert upstream.payload["options"] == {"num_predict": 50}
+
+
+@pytest.mark.parametrize(
+    ("build", "reply", "cached"),
+    [
+        (openai, {"usage": {"prompt_tokens": 9, "completion_tokens": 3}}, None),
+        (
+            openai,
+            {
+                "usage": {
+                    "prompt_tokens": 9,
+                    "completion_tokens": 3,
+                    "total_tokens": 12,
+                    "prompt_tokens_details": {"cached_tokens": 4, "audio_tokens": 0},
+                }
+            },
+            4,
+        ),
+        (
+            openai,
+            {
+                "usage": {
+                    "prompt_tokens": 9,
+                    "completion_tokens": 3,
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                }
+            },
+            0,
+        ),
+        (
+            openai,
+            {
+                "usage": {
+                    "prompt_tokens": 9,
+                    "completion_tokens": 3,
+                    "prompt_tokens_details": {"audio_tokens": 0},
+                }
+            },
+            None,
+        ),
+        (
+            gemini,
+            {
+                "usageMetadata": {
+                    "promptTokenCount": 9,
+                    "cachedContentTokenCount": 4,
+                    "candidatesTokenCount": 3,
+                }
+            },
+            4,
+        ),
+        (gemini, {"usageMetadata": {"promptTokenCount": 9, "thoughtsTokenCount": 3}}, None),
+        (ollama, {"prompt_eval_count": 9, "eval_count": 3}, None),
+    ],
+)
+async def test_usage_with_cached_tokens(
+    build: ProviderFactory, reply: dict, cached: int | None
+) -> None:
+    base = {openai: OPENAI_REPLY, gemini: GEMINI_REPLY, ollama: OLLAMA_REPLY}[build]
+
+    usage = (await build(Upstream({**base, **reply})).complete(make_request())).usage
+
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (9, 3, 12)
+    details = None if cached is None else {"cached_tokens": cached}
+    assert usage.model_dump()["prompt_tokens_details"] == details
+
+
+@pytest.mark.parametrize(
+    ("build", "reply"),
+    [
+        (openai, {"usage": None}),
+        (openai, {"usage": {}}),
+        # Half of the counts would give a cost that is too low.
+        (openai, {"usage": {"prompt_tokens": 9}}),
+        (openai, {"usage": {"completion_tokens": 3, "total_tokens": 12}}),
+        (gemini, {"usageMetadata": {}}),
+        (gemini, {"usageMetadata": {"candidatesTokenCount": 3}}),
+        (ollama, {"prompt_eval_count": None, "eval_count": None}),
+    ],
+)
+async def test_missing_usage_is_unknown_and_not_zero(build: ProviderFactory, reply: dict) -> None:
+    base = {openai: OPENAI_REPLY, gemini: GEMINI_REPLY, ollama: OLLAMA_REPLY}[build]
+
+    assert (await build(Upstream({**base, **reply})).complete(make_request())).usage is None
+
+
+@pytest.mark.parametrize(
+    ("build", "reply"),
+    [
+        (openai, {"usage": {"prompt_tokens": 9, "completion_tokens": 0, "total_tokens": 9}}),
+        # Gemini leaves out counts that are zero, and Ollama those of a cached prompt.
+        (gemini, {"usageMetadata": {"promptTokenCount": 9, "totalTokenCount": 9}}),
+        (ollama, {"prompt_eval_count": 9, "eval_count": None}),
+    ],
+)
+async def test_reported_zero_is_kept(build: ProviderFactory, reply: dict) -> None:
+    base = {openai: OPENAI_REPLY, gemini: GEMINI_REPLY, ollama: OLLAMA_REPLY}[build]
+
+    usage = (await build(Upstream({**base, **reply})).complete(make_request())).usage
+
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (9, 0, 9)
 
 
 async def test_openai_tool_conversation_drops_vendor_data() -> None:
@@ -543,7 +728,7 @@ async def test_tool_calls_are_parsed(build: ProviderFactory, reply: dict) -> Non
     assert call.type == "function"
     assert call.function.name == "get_weather"
     assert call.function.arguments == '{"city": "القاهرة"}'
-    assert response.usage.total_tokens == 0
+    assert response.usage is None
 
 
 async def test_gemini_signature_survives_a_round_trip() -> None:
@@ -610,7 +795,7 @@ async def test_empty_reply_is_valid(build: ProviderFactory, reply: dict) -> None
     message = response.choices[0].message
     assert (message.content, message.tool_calls) == ("", None)
     assert response.choices[0].finish_reason == "stop"
-    assert response.usage.total_tokens == 0
+    assert response.usage is None
 
 
 @pytest.mark.parametrize(

@@ -81,7 +81,7 @@ def ndjson(*events: Any) -> bytes:
 
 def openai_event(delta: dict[str, Any], finish_reason: str | None = None) -> dict[str, Any]:
     choice = {"index": 0, "delta": delta, "finish_reason": finish_reason}
-    return {"id": "chatcmpl-1", "created": 1700000000, "model": "gpt-4o-mini", "choices": [choice]}
+    return {"id": "chatcmpl-1", "created": 1700000000, "model": "gpt-6-luna", "choices": [choice]}
 
 
 STREAMS: dict[str, list[bytes]] = {

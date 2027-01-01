@@ -19,6 +19,7 @@ from aegis_ai.schemas import (
     ChatMessage,
     ToolCall,
     ToolFunctionCall,
+    Usage,
 )
 
 FINISH_REASONS = {
@@ -36,10 +37,10 @@ PLACEHOLDER_SIGNATURE = "skip_thought_signature_validator"
 
 
 class GeminiStreamTranslator(StreamTranslator):
-    def __init__(self, model: str, *, include_usage: bool) -> None:
-        super().__init__(model, include_usage=include_usage)
+    def __init__(self, model: str) -> None:
+        super().__init__(model)
         self._finish_reason = "stop"
-        self._tokens = (0, 0)
+        self._usage: Usage | None = None
 
     def translate(self, event: dict[str, Any]) -> list[ChatCompletionChunk]:
         chunks = self._start(event.get("modelVersion"))
@@ -54,14 +55,13 @@ class GeminiStreamTranslator(StreamTranslator):
         if finish_reason := _read_finish_reason(event):
             self._finish_reason = finish_reason
             self.complete = True
-        if event.get("usageMetadata"):
-            self._tokens = _count_tokens(event)
+        self._usage = _parse_usage(event) or self._usage
         return chunks
 
     def end(self) -> list[ChatCompletionChunk]:
         chunks = [self._chunks.finish(self._finish_reason)]
-        if self._include_usage:
-            chunks.append(self._chunks.usage(*self._tokens))
+        if self._usage:
+            chunks.append(self._chunks.usage(self._usage))
         return chunks
 
 
@@ -101,8 +101,8 @@ class GeminiProvider(HTTPLLMProvider):
         generation_config: dict[str, Any] = {}
         if request.temperature is not None:
             generation_config["temperature"] = request.temperature
-        if request.max_tokens is not None:
-            generation_config["maxOutputTokens"] = request.max_tokens
+        if request.token_limit is not None:
+            generation_config["maxOutputTokens"] = request.token_limit
         response_format = request.response_format or {}
         if response_format.get("type") in ("json_object", "json_schema"):
             generation_config["responseMimeType"] = "application/json"
@@ -195,14 +195,12 @@ class GeminiProvider(HTTPLLMProvider):
 
     def _parse_response(self, body: dict[str, Any], model: str) -> ChatCompletionResponse:
         parts = _parse_parts(body)
-        prompt_tokens, completion_tokens = _count_tokens(body)
         return self._single_choice_response(
             model=body.get("modelVersion") or model,
             content="".join(part for part in parts if isinstance(part, str)),
             tool_calls=[part for part in parts if isinstance(part, ToolCall)],
             finish_reason=_read_finish_reason(body) or "stop",
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
+            usage=_parse_usage(body),
         )
 
 
@@ -233,13 +231,17 @@ def _read_finish_reason(body: dict[str, Any]) -> str | None:
     return FINISH_REASONS.get(reason, "stop") if reason else None
 
 
-def _count_tokens(body: dict[str, Any]) -> tuple[int, int]:
+def _parse_usage(body: dict[str, Any]) -> Usage | None:
     usage = body.get("usageMetadata") or {}
-    # Thinking tokens are billed as output but reported separately.
-    completion_tokens = (usage.get("candidatesTokenCount") or 0) + (
-        usage.get("thoughtsTokenCount") or 0
+    if usage.get("promptTokenCount") is None:
+        return None
+    # Gemini leaves out counts that are zero. Thinking tokens are billed as output.
+    return Usage.from_counts(
+        prompt_tokens=usage["promptTokenCount"],
+        completion_tokens=(usage.get("candidatesTokenCount") or 0)
+        + (usage.get("thoughtsTokenCount") or 0),
+        cached_tokens=usage.get("cachedContentTokenCount") or 0,
     )
-    return usage.get("promptTokenCount") or 0, completion_tokens
 
 
 def _parse_tool_call(call: dict[str, Any], signature: str | None) -> ToolCall:

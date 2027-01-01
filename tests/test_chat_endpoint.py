@@ -24,7 +24,7 @@ from aegis_ai.schemas import (
     ResponseMessage,
     ToolCall,
     ToolFunctionCall,
-    UsageInfo,
+    Usage,
 )
 
 CHAT_URL = "/v1/chat/completions"
@@ -48,7 +48,7 @@ class FixedReplyProvider(MockLLMProvider):
             model="fixed-model",
             provider=self.name,
             choices=[ChatChoice(message=self.message)],
-            usage=UsageInfo(prompt_tokens=1, completion_tokens=0, total_tokens=1),
+            usage=Usage(prompt_tokens=1, completion_tokens=0, total_tokens=1),
         )
 
     async def health_check(self) -> bool:

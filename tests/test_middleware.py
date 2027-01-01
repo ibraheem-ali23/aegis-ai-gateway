@@ -186,14 +186,14 @@ def test_log_entry_of_a_completion(
         httpx.Response(
             200,
             json={
-                "model": "gpt-4o-mini-2024",
+                "model": "gpt-6-luna-2026-10-01",
                 "choices": [{"message": {"content": "Hi"}}],
                 "usage": USAGE,
             },
         )
     ]
 
-    ask(start_gateway(), model="gpt-4o-mini")
+    ask(start_gateway(), model="gpt-6-luna")
 
     (entry,) = read_logs()
     assert isinstance(entry["duration_ms"], float)
@@ -205,11 +205,12 @@ def test_log_entry_of_a_completion(
         "method": "POST",
         "path": CHAT_URL,
         "status_code": 200,
-        "model": "gpt-4o-mini-2024",
+        "model": "gpt-6-luna-2026-10-01",
         "stream": False,
         "provider": "openai",
         "fallback_used": False,
         "attempts": 1,
+        "cached_tokens": 0,
         **USAGE,
     }
 
@@ -235,12 +236,13 @@ def test_log_entry_of_a_complete_stream(
         "method": "POST",
         "path": CHAT_URL,
         "status_code": 200,
-        "model": "gpt-4o-mini",
+        "model": "gpt-6-luna",
         "stream": True,
         "provider": "openai",
         "fallback_used": False,
         "attempts": 1,
         "stream_outcome": "completed",
+        "cached_tokens": 0,
         **USAGE,
     }
 
@@ -508,7 +510,7 @@ def test_text_format(start_gateway: GatewayFactory, capsys: pytest.CaptureFixtur
     lines = [line for line in capsys.readouterr().out.splitlines() if COMPLETED in line]
     assert len(lines) == 1
     assert " request_id=trace-1 method=POST path=/v1/chat/completions status_code=200 " in lines[0]
-    assert " provider=openai fallback_used=false attempts=1 " in lines[0]
+    assert " provider=openai fallback_used=false attempts=1" in lines[0]
 
 
 async def call(app: Any, request_id: str = "trace-1", **scope: Any) -> list[dict[str, Any]]:

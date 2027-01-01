@@ -34,7 +34,7 @@ def openai_chunk(
         "id": "chatcmpl-upstream",
         "object": "chat.completion.chunk",
         "created": 1700000000,
-        "model": "gpt-4o-mini-2024-07-18",
+        "model": "gpt-6-luna-2026-10-01",
         "system_fingerprint": "fp_1",
         "choices": [choice],
         **fields,
@@ -175,19 +175,19 @@ async def test_text_is_streamed_in_openai_format(vendor: str) -> None:
         {},
     ]
     assert finish_reasons(chunks) == [None, None, None, "stop"]
-    assert all(chunk.usage is None for chunk in chunks)
     assert {chunk.object for chunk in chunks} == {"chat.completion.chunk"}
     # Every chunk belongs to the same reply.
     assert len({(chunk.id, chunk.created, chunk.model) for chunk in chunks}) == 1
     assert chunks[0].id.startswith("chatcmpl-")
     assert chunks[0].created > 0
-    models = {"openai": "gpt-4o-mini-2024-07-18", "gemini": "gemini-3.6-flash"}
+    models = {"openai": "gpt-6-luna-2026-10-01", "gemini": "gemini-3.6-flash"}
     assert chunks[0].model == models.get(vendor, "llama3.2")
 
 
 @all_vendors
-async def test_usage_is_sent_when_requested(vendor: str) -> None:
-    chunks = await collect(Vendor(vendor, REPLIES[vendor]).stream(**WITH_USAGE))
+@pytest.mark.parametrize("options", [{}, WITH_USAGE])
+async def test_usage_is_always_reported(vendor: str, options: dict) -> None:
+    chunks = await collect(Vendor(vendor, REPLIES[vendor]).stream(**options))
 
     assert finish_reasons(chunks) == [None, None, None, "stop"]
     assert [chunk.usage for chunk in chunks[:-1]] == [None] * 4
@@ -197,16 +197,85 @@ async def test_usage_is_sent_when_requested(vendor: str) -> None:
     assert last["id"] == chunks[0].id
 
 
+NO_USAGE = {
+    "openai": sse(*OPENAI_EVENTS, DONE),
+    "gemini": sse(gemini_event({"text": "Hi!"}, finish="STOP")),
+    "ollama": ndjson(ollama_event("Hi!"), ollama_event(done="stop")),
+}
+
+
+@all_vendors
+async def test_missing_usage_is_not_made_up(vendor: str) -> None:
+    chunks = await collect(Vendor(vendor, NO_USAGE[vendor]).stream(**WITH_USAGE))
+
+    assert text(chunks) == "Hi!"
+    assert all(chunk.choices and chunk.usage is None for chunk in chunks)
+
+
 @pytest.mark.parametrize(
-    ("options", "expected"),
+    ("vendor", "body"),
     [
-        ({}, {"stream": True}),
-        ({"stream_options": {}}, {"stream": True}),
-        ({"stream_options": {"include_usage": False}}, {"stream": True}),
-        (WITH_USAGE, {"stream": True, **WITH_USAGE}),
+        (
+            "openai",
+            sse(
+                *OPENAI_EVENTS,
+                openai_chunk(
+                    choices=[],
+                    usage={
+                        "prompt_tokens": 9,
+                        "completion_tokens": 3,
+                        "prompt_tokens_details": {"cached_tokens": 4},
+                    },
+                ),
+                DONE,
+            ),
+        ),
+        (
+            "gemini",
+            sse(
+                gemini_event(
+                    {"text": "Hi!"},
+                    finish="STOP",
+                    usageMetadata={
+                        "promptTokenCount": 9,
+                        "candidatesTokenCount": 3,
+                        "cachedContentTokenCount": 4,
+                    },
+                )
+            ),
+        ),
     ],
 )
-async def test_openai_request(options: dict, expected: dict) -> None:
+async def test_cached_tokens_are_reported(vendor: str, body: bytes) -> None:
+    chunks = await collect(Vendor(vendor, body).stream())
+
+    assert chunks[-1].usage.cached_tokens == 4
+    assert chunks[-1].usage.total_tokens == 12
+
+
+async def test_gemini_keeps_the_last_token_counts() -> None:
+    upstream = Vendor(
+        "gemini",
+        sse(
+            gemini_event({"text": "Hi!"}, **GEMINI_TOKENS),
+            # The counts may be missing at the end.
+            gemini_event(finish="STOP", usageMetadata={}),
+        ),
+    )
+
+    assert (await collect(upstream.stream()))[-1].usage.total_tokens == 12
+
+
+async def test_openai_usage_alone_is_an_empty_reply() -> None:
+    # Otherwise the gateway would commit to a stream that has nothing to say.
+    assert await collect(Vendor("openai", sse(OPENAI_USAGE, DONE)).stream()) == []
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"stream_options": {}}, {"stream_options": {"include_usage": False}}, WITH_USAGE],
+)
+async def test_openai_request(options: dict) -> None:
     upstream = Vendor("openai", REPLIES["openai"])
 
     await collect(upstream.stream(temperature=0.1, **options))
@@ -215,10 +284,12 @@ async def test_openai_request(options: dict, expected: dict) -> None:
     assert (request.method, str(request.url)) == ("POST", "https://openai.test/v1/chat/completions")
     assert request.headers["Authorization"] == "Bearer test-key"
     assert upstream.payload == {
-        "model": "gpt-4o-mini",
+        "model": "gpt-6-luna",
         "messages": [{"role": "user", "content": "Hello"}],
         "temperature": 0.1,
-        **expected,
+        "stream": True,
+        # The gateway always needs the token counts.
+        **WITH_USAGE,
     }
 
 
@@ -404,10 +475,10 @@ async def test_gemini_counts_thinking_tokens_but_hides_thoughts() -> None:
         ),
     )
 
-    chunks = await collect(upstream.stream(**WITH_USAGE))
+    chunks = await collect(upstream.stream())
 
     assert text(chunks) == "42"
-    assert chunks[-1].usage.model_dump() == {
+    assert chunks[-1].usage.model_dump(exclude_none=True) == {
         "prompt_tokens": 5,
         "completion_tokens": 21,
         "total_tokens": 26,
@@ -445,16 +516,16 @@ async def test_openai_compatible_servers_may_leave_out_fields() -> None:
     assert finish_reasons(chunks) == [None, None, "stop"]
     assert len({(chunk.id, chunk.created) for chunk in chunks}) == 1
     assert chunks[0].id.startswith("chatcmpl-")
-    assert chunks[0].model == "gpt-4o-mini"
-    # Clients read the first choice of every chunk, unless they asked for the usage.
+    assert chunks[0].model == "gpt-6-luna"
     assert all(chunk.choices for chunk in chunks)
+    # Only half of the token counts are known.
     assert all(chunk.usage is None for chunk in chunks)
 
 
-async def test_openai_usage_next_to_a_choice_is_kept_when_requested() -> None:
+async def test_openai_usage_next_to_a_choice_is_kept() -> None:
     last = openai_chunk(finish_reason="stop", usage={"prompt_tokens": 1, "completion_tokens": 2})
 
-    chunks = await collect(Vendor("openai", sse(last, DONE)).stream(**WITH_USAGE))
+    chunks = await collect(Vendor("openai", sse(last, DONE)).stream())
 
     assert chunks[0].choices[0].finish_reason == "stop"
     assert chunks[0].usage.total_tokens == 3
@@ -816,8 +887,10 @@ async def test_mock_streams_its_reply_in_words(reply: str) -> None:
 
     assert deltas(chunks)[0] == {"role": "assistant", "content": ""}
     assert text(chunks) == reply
-    assert len(chunks) == 2 + max(len(reply.split()), 1 if reply else 0)
-    assert finish_reasons(chunks) == [None] * (len(chunks) - 1) + ["stop"]
+    *parts, usage = chunks
+    assert len(parts) == 2 + max(len(reply.split()), 1 if reply else 0)
+    assert finish_reasons(chunks) == [None] * (len(parts) - 1) + ["stop"]
+    assert usage.choices == []
     assert len({(chunk.id, chunk.created) for chunk in chunks}) == 1
     assert {chunk.model for chunk in chunks} == {"mock-gpt-4o"}
 

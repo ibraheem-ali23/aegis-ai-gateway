@@ -12,7 +12,7 @@ from aegis_ai.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     ResponseMessage,
-    UsageInfo,
+    Usage,
 )
 
 CHARS_PER_TOKEN = 4
@@ -39,35 +39,30 @@ class MockLLMProvider(BaseLLMProvider):
         self.fail_with = fail_with
 
     async def complete(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
-        reply, prompt_tokens, completion_tokens = self._reply(request)
+        reply, usage = self._reply(request)
         return ChatCompletionResponse(
             id=f"chatcmpl-{uuid4().hex}",
             created=int(time.time()),
             model=resolve_model(self.name, request.model, self.default_model),
             provider=self.name,
             choices=[ChatChoice(message=ResponseMessage(content=reply))],
-            usage=UsageInfo(
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=prompt_tokens + completion_tokens,
-            ),
+            usage=usage,
         )
 
     async def stream_chat_completion(
         self, request: ChatCompletionRequest
     ) -> AsyncGenerator[ChatCompletionChunk, None]:
-        reply, prompt_tokens, completion_tokens = self._reply(request)
+        reply, usage = self._reply(request)
         chunks = ChunkBuilder(resolve_model(self.name, request.model, self.default_model))
         yield chunks.start()
         # Words keep the whitespace around them, so that joining the pieces restores the text.
         for piece in re.findall(r"\s*\S+\s*|\s+", reply):
             yield chunks.text(piece)
         yield chunks.finish("stop")
-        if request.stream_options and request.stream_options.include_usage:
-            yield chunks.usage(prompt_tokens, completion_tokens)
+        yield chunks.usage(usage)
 
-    def _reply(self, request: ChatCompletionRequest) -> tuple[str, int, int]:
-        """Return the reply with its prompt and completion tokens, or raise the injected failure."""
+    def _reply(self, request: ChatCompletionRequest) -> tuple[str, Usage]:
+        """Return the reply with its token counts, or raise the injected failure."""
         if self.fail_with is not None:
             raise self.fail_with
 
@@ -75,7 +70,7 @@ class MockLLMProvider(BaseLLMProvider):
         if reply is None:
             reply = f"Mock response to: {request.messages[-1].content}"
         prompt_tokens = sum(_estimate_tokens(message.content) for message in request.messages)
-        return reply, prompt_tokens, _estimate_tokens(reply)
+        return reply, Usage.from_counts(prompt_tokens, _estimate_tokens(reply))
 
     async def health_check(self) -> bool:
         return self.fail_with is None

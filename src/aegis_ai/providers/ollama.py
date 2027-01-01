@@ -15,6 +15,7 @@ from aegis_ai.schemas import (
     ChatMessage,
     ToolCall,
     ToolFunctionCall,
+    Usage,
 )
 
 
@@ -29,8 +30,8 @@ class OllamaStreamTranslator(StreamTranslator):
         if event.get("done"):
             self.done = True
             chunks.append(self._chunks.finish(_finish_reason(event)))
-            if self._include_usage:
-                chunks.append(self._chunks.usage(*_count_tokens(event)))
+            if usage := _parse_usage(event):
+                chunks.append(self._chunks.usage(usage))
         return chunks
 
 
@@ -48,8 +49,8 @@ class OllamaProvider(HTTPLLMProvider):
         options: dict[str, Any] = {}
         if request.temperature is not None:
             options["temperature"] = request.temperature
-        if request.max_tokens is not None:
-            options["num_predict"] = request.max_tokens
+        if request.token_limit is not None:
+            options["num_predict"] = request.token_limit
 
         tool_names = tool_names_by_id(request.messages)
         payload: dict[str, Any] = {
@@ -99,14 +100,12 @@ class OllamaProvider(HTTPLLMProvider):
 
     def _parse_response(self, body: dict[str, Any], model: str) -> ChatCompletionResponse:
         message = body["message"]
-        prompt_tokens, completion_tokens = _count_tokens(body)
         return self._single_choice_response(
             model=body.get("model") or model,
             content=message.get("content") or "",
             tool_calls=_parse_tool_calls(message),
             finish_reason=_finish_reason(body),
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
+            usage=_parse_usage(body),
         )
 
 
@@ -127,5 +126,8 @@ def _finish_reason(body: dict[str, Any]) -> str:
     return "length" if body.get("done_reason") == "length" else "stop"
 
 
-def _count_tokens(body: dict[str, Any]) -> tuple[int, int]:
-    return body.get("prompt_eval_count") or 0, body.get("eval_count") or 0
+def _parse_usage(body: dict[str, Any]) -> Usage | None:
+    prompt_tokens, completion_tokens = body.get("prompt_eval_count"), body.get("eval_count")
+    if prompt_tokens is None and completion_tokens is None:
+        return None
+    return Usage.from_counts(prompt_tokens or 0, completion_tokens or 0)

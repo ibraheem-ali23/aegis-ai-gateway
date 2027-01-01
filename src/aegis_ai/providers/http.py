@@ -34,7 +34,7 @@ from aegis_ai.schemas import (
     ChatMessage,
     ResponseMessage,
     ToolCall,
-    UsageInfo,
+    Usage,
 )
 
 END_OF_STREAM = b"[DONE]"
@@ -127,8 +127,7 @@ class HTTPLLMProvider(BaseLLMProvider):
     ) -> AsyncGenerator[ChatCompletionChunk, None]:
         model = resolve_model(self.name, request.model, self.default_model)
         path, payload = self._build_stream_request(request, model)
-        include_usage = request.stream_options is not None and request.stream_options.include_usage
-        translator = self.stream_translator(model, include_usage=include_usage)
+        translator = self.stream_translator(model)
 
         async with self._open_stream(path, payload) as response:
             lines = split_lines(response.aiter_bytes())
@@ -291,8 +290,7 @@ class HTTPLLMProvider(BaseLLMProvider):
         content: str,
         tool_calls: list[ToolCall],
         finish_reason: str,
-        prompt_tokens: int,
-        completion_tokens: int,
+        usage: Usage | None,
     ) -> ChatCompletionResponse:
         """Build a response for APIs that return one reply and no OpenAI-style envelope."""
         return ChatCompletionResponse(
@@ -306,11 +304,7 @@ class HTTPLLMProvider(BaseLLMProvider):
                     finish_reason="tool_calls" if tool_calls else finish_reason,
                 )
             ],
-            usage=UsageInfo(
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=prompt_tokens + completion_tokens,
-            ),
+            usage=usage,
         )
 
 

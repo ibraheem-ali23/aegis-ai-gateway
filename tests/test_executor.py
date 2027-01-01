@@ -431,9 +431,9 @@ async def test_unregistered_provider_is_not_replaced(fake_time: FakeTime) -> Non
     ("model", "openai_model", "gemini_model"),
     [
         ("auto", "openai-default", "gemini-default"),
-        ("flagship", "gpt-4o", "gemini-4-carbon"),
-        ("gpt-4o", "gpt-4o", "gemini-4-carbon"),
-        ("gemini-4-carbon", "gpt-4o", "gemini-4-carbon"),
+        ("flagship", "gpt-6.2-sol", "gemini-4-carbon"),
+        ("gpt-4o", "gpt-6.2-sol", "gemini-4-carbon"),
+        ("gemini-4-carbon", "gpt-6.2-sol", "gemini-4-carbon"),
         # Only the primary can know a custom name, so the fallback uses its own default.
         ("my-custom-model", "my-custom-model", "gemini-default"),
     ],

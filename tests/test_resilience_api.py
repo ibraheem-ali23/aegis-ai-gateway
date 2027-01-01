@@ -78,7 +78,7 @@ def test_outage_falls_back_to_the_next_provider(
     assert fake_time.sleeps == ([2.0, 2.0] if limited else [0.5, 1.0])
 
     openai_request, gemini_request = upstreams.requests[0][1], upstreams.requests[-1][1]
-    assert json.loads(openai_request.content)["model"] == "gpt-4o"
+    assert json.loads(openai_request.content)["model"] == "gpt-6.2-sol"
     assert gemini_request.url.path == "/models/gemini-4-carbon:generateContent"
     assert "Authorization" not in gemini_request.headers
 

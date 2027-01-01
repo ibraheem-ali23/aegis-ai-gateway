@@ -8,6 +8,7 @@ from aegis_ai.api.errors import ErrorResponse
 from aegis_ai.api.middleware import elapsed_ms
 from aegis_ai.api.provider_health import ProvidersHealthResponse, report_provider_health
 from aegis_ai.api.streaming import ChatStreamResponse
+from aegis_ai.api.telemetry import usage_context
 from aegis_ai.core.config import Settings, get_settings
 from aegis_ai.providers import ProviderRegistry
 from aegis_ai.resilience import (
@@ -96,10 +97,15 @@ async def create_chat_completion(
         # This waits for the first chunk, so that earlier errors still get their HTTP status.
         streamed = await executor.execute_stream(resolved, provider_name, log_context)
         log_context["ttft_ms"] = elapsed_ms(http_request.state.started_at)
-        return ChatStreamResponse(streamed.stream, _routing_headers(streamed), log_context)
+        return ChatStreamResponse(
+            streamed.stream,
+            _routing_headers(streamed),
+            log_context,
+            include_usage=resolved.wants_stream_usage,
+        )
 
     result = await executor.execute(resolved, provider_name, log_context)
-    log_context.update(result.response.usage.model_dump(), model=result.response.model)
+    log_context.update(usage_context(result.response.usage), model=result.response.model)
     response.headers.update(_routing_headers(result))
     return result.response
 

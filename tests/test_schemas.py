@@ -15,7 +15,7 @@ from aegis_ai.schemas import (
     ResponseMessage,
     ToolCall,
     ToolFunctionCall,
-    UsageInfo,
+    Usage,
 )
 
 USER_MESSAGE = {"role": "user", "content": "Hello"}
@@ -33,6 +33,8 @@ def test_request_applies_defaults() -> None:
     assert request.messages == [ChatMessage(role="user", content="Hello")]
     assert request.temperature is None
     assert request.max_tokens is None
+    assert request.max_completion_tokens is None
+    assert request.reasoning_effort is None
     assert request.stream is False
     assert request.tools is None
     assert request.tool_choice is None
@@ -41,7 +43,7 @@ def test_request_applies_defaults() -> None:
 
 def test_request_accepts_full_payload() -> None:
     payload = {
-        "model": "gpt-4o-mini",
+        "model": "gpt-6-luna",
         "messages": [
             {"role": "system", "content": "Be brief."},
             {"role": "user", "content": "Hello"},
@@ -50,6 +52,8 @@ def test_request_accepts_full_payload() -> None:
         ],
         "temperature": 0.2,
         "max_tokens": 64,
+        "max_completion_tokens": 128,
+        "reasoning_effort": "low",
         "stream": True,
         "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {}}}],
         "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
@@ -128,6 +132,10 @@ def test_request_accepts_temperature(temperature: float | None) -> None:
         pytest.param({"temperature": 2.1}, ("temperature",), id="temperature-too-high"),
         pytest.param({"max_tokens": 0}, ("max_tokens",), id="max-tokens-zero"),
         pytest.param({"max_tokens": -1}, ("max_tokens",), id="max-tokens-negative"),
+        pytest.param(
+            {"max_completion_tokens": 0}, ("max_completion_tokens",), id="completion-tokens-zero"
+        ),
+        pytest.param({"reasoning_effort": "extreme"}, ("reasoning_effort",), id="unknown-effort"),
         pytest.param({"tools": ["get_weather"]}, ("tools", 0), id="tool-not-an-object"),
         pytest.param({"response_format": "json"}, ("response_format",), id="format-not-an-object"),
         pytest.param(
@@ -146,6 +154,31 @@ def test_request_rejects_invalid_input(
     assert [error["loc"] for error in exc_info.value.errors()] == [location]
 
 
+@pytest.mark.parametrize(
+    ("limits", "expected"),
+    [
+        ({}, None),
+        ({"max_tokens": 5}, 5),
+        ({"max_completion_tokens": 7}, 7),
+        ({"max_tokens": 5, "max_completion_tokens": 7}, 7),
+        ({"max_tokens": 5, "max_completion_tokens": None}, 5),
+    ],
+)
+def test_newer_token_limit_is_preferred(limits: dict[str, int], expected: int | None) -> None:
+    request = ChatCompletionRequest.model_validate({"messages": [USER_MESSAGE], **limits})
+
+    assert request.token_limit == expected
+
+
+@pytest.mark.parametrize("effort", ["none", "minimal", "low", "medium", "high", "xhigh"])
+def test_request_accepts_reasoning_efforts(effort: str) -> None:
+    request = ChatCompletionRequest.model_validate(
+        {"messages": [USER_MESSAGE], "reasoning_effort": effort}
+    )
+
+    assert request.reasoning_effort == effort
+
+
 def test_request_requires_messages() -> None:
     with pytest.raises(ValidationError):
         ChatCompletionRequest.model_validate({})
@@ -155,17 +188,17 @@ def test_response_serializes_to_openai_shape() -> None:
     response = ChatCompletionResponse(
         id="chatcmpl-123",
         created=1700000000,
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
         provider="mock",
         choices=[ChatChoice(message=ResponseMessage(content="Hi."))],
-        usage=UsageInfo(prompt_tokens=3, completion_tokens=2, total_tokens=5),
+        usage=Usage(prompt_tokens=3, completion_tokens=2, total_tokens=5),
     )
 
     assert response.model_dump(exclude_none=True) == {
         "id": "chatcmpl-123",
         "object": "chat.completion",
         "created": 1700000000,
-        "model": "gpt-4o-mini",
+        "model": "gpt-6-luna",
         "provider": "mock",
         "choices": [
             {
@@ -176,6 +209,34 @@ def test_response_serializes_to_openai_shape() -> None:
         ],
         "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
     }
+
+
+def test_unknown_usage_is_left_out() -> None:
+    response = ChatCompletionResponse(
+        id="chatcmpl-123", created=1700000000, model="m", provider="openai", choices=[]
+    )
+
+    assert response.usage is None
+    assert "usage" not in response.model_dump(exclude_none=True)
+
+
+def test_usage_serializes_cached_tokens_like_openai() -> None:
+    usage = Usage.from_counts(10, 5, cached_tokens=4)
+
+    assert usage.cached_tokens == 4
+    assert usage.model_dump() == {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+        "prompt_tokens_details": {"cached_tokens": 4},
+    }
+
+
+def test_usage_without_cached_tokens() -> None:
+    usage = Usage.from_counts(10, 5)
+
+    assert usage.prompt_tokens_details is None
+    assert usage.cached_tokens == 0
 
 
 def test_response_message_may_be_empty() -> None:
@@ -200,7 +261,13 @@ def test_request_accepts_stream_options(options: dict[str, Any], include_usage: 
         {"messages": [{"role": "user", "content": "Hi"}], "stream": True, "stream_options": options}
     )
 
-    assert request.stream_options.include_usage is include_usage
+    assert request.wants_stream_usage is include_usage
+
+
+def test_stream_usage_is_off_by_default() -> None:
+    request = ChatCompletionRequest.model_validate({"messages": [USER_MESSAGE], "stream": True})
+
+    assert request.wants_stream_usage is False
 
 
 @pytest.mark.parametrize(
@@ -219,7 +286,7 @@ def test_request_accepts_stream_options(options: dict[str, Any], include_usage: 
         ),
         (
             [],
-            UsageInfo(prompt_tokens=1, completion_tokens=2, total_tokens=3),
+            Usage(prompt_tokens=1, completion_tokens=2, total_tokens=3),
             {
                 "choices": [],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
@@ -228,7 +295,7 @@ def test_request_accepts_stream_options(options: dict[str, Any], include_usage: 
     ],
 )
 def test_chunk_serializes_to_openai_shape(
-    choices: list[ChatCompletionChunkChoice], usage: UsageInfo | None, expected: dict[str, Any]
+    choices: list[ChatCompletionChunkChoice], usage: Usage | None, expected: dict[str, Any]
 ) -> None:
     chunk = ChatCompletionChunk(
         id="chatcmpl-1", created=1700000000, model="m", choices=choices, usage=usage

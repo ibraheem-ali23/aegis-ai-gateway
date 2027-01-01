@@ -65,6 +65,7 @@ class BaseLLMProvider(ABC):
     ) -> AsyncGenerator[ChatCompletionChunk, None]:
         """Yield the completion for a chat request in chunks.
 
+        The token counts are included if they are known, whether or not the client asked for them.
         Nothing is sent before the first iteration, which also raises errors such as a rejected
         request. A reply that breaks off raises an error instead of ending normally. Closing the
         generator cancels the call to the provider.

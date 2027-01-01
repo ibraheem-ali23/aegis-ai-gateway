@@ -50,22 +50,63 @@ class StreamOptions(BaseModel):
     include_usage: bool = False
 
 
+ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
+
+
 class ChatCompletionRequest(BaseModel):
     model: str | None = None
     messages: list[ChatMessage] = Field(min_length=1)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    # OpenAI has replaced max_tokens with max_completion_tokens, but clients still send both.
     max_tokens: int | None = Field(default=None, gt=0)
+    max_completion_tokens: int | None = Field(default=None, ge=1)
+    reasoning_effort: ReasoningEffort | None = None
     stream: bool = False
     stream_options: StreamOptions | None = None
     tools: list[dict[str, Any]] | None = None
     tool_choice: str | dict[str, Any] | None = None
     response_format: dict[str, Any] | None = None
 
+    @property
+    def token_limit(self) -> int | None:
+        """The limit for the length of the reply, whichever field it was sent in."""
+        if self.max_completion_tokens is not None:
+            return self.max_completion_tokens
+        return self.max_tokens
 
-class UsageInfo(BaseModel):
+    @property
+    def wants_stream_usage(self) -> bool:
+        return self.stream_options is not None and self.stream_options.include_usage
+
+
+class PromptTokensDetails(BaseModel):
+    cached_tokens: int = Field(default=0, ge=0)
+
+
+class Usage(BaseModel):
+    """Token counts of a completion. The prompt tokens include the cached ones."""
+
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
+    prompt_tokens_details: PromptTokensDetails | None = None
+
+    @classmethod
+    def from_counts(
+        cls, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0
+    ) -> Self:
+        return cls(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+            prompt_tokens_details=(
+                PromptTokensDetails(cached_tokens=cached_tokens) if cached_tokens > 0 else None
+            ),
+        )
+
+    @property
+    def cached_tokens(self) -> int:
+        return self.prompt_tokens_details.cached_tokens if self.prompt_tokens_details else 0
 
 
 class ChatChoice(BaseModel):
@@ -83,7 +124,8 @@ class ChatCompletionResponse(BaseModel):
     model: str
     provider: str
     choices: list[ChatChoice]
-    usage: UsageInfo
+    # None if the provider did not report the tokens. Zeros would look like a free request.
+    usage: Usage | None = None
 
 
 class ToolCallFunctionDelta(BaseModel):
@@ -121,4 +163,4 @@ class ChatCompletionChunk(BaseModel):
     created: int
     model: str
     choices: list[ChatCompletionChunkChoice]
-    usage: UsageInfo | None = None
+    usage: Usage | None = None

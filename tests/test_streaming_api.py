@@ -13,9 +13,11 @@ from conftest import (
     FakeBody,
     FakeTime,
     GatewayFactory,
+    LogReader,
     Outcome,
     Upstreams,
     error_of,
+    openai_event,
     sse,
 )
 from fastapi.testclient import TestClient
@@ -89,7 +91,7 @@ def test_wire_format(start_gateway: GatewayFactory) -> None:
 
     start = (
         'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,'
-        '"model":"gpt-4o-mini","choices":[{"index":0,"delta":'
+        '"model":"gpt-6-luna","choices":[{"index":0,"delta":'
     )
     assert response.text == (
         f'{start}{{"role":"assistant","content":""}}}}]}}\n\n'
@@ -118,6 +120,104 @@ def test_mock_streams_with_usage(start_gateway: GatewayFactory) -> None:
     assert chunks[-2]["choices"] == []
     assert chunks[-2]["usage"] == {"prompt_tokens": 4, "completion_tokens": 9, "total_tokens": 13}
     assert all("usage" not in chunk for chunk in chunks[:-2])
+
+
+OPENAI_USAGE = {
+    "prompt_tokens": 1000,
+    "completion_tokens": 200,
+    "total_tokens": 1200,
+    "prompt_tokens_details": {"cached_tokens": 400},
+}
+LOGGED_USAGE = {
+    "prompt_tokens": 1000,
+    "completion_tokens": 200,
+    "total_tokens": 1200,
+    "cached_tokens": 400,
+}
+SEPARATE_USAGE = FakeBody(
+    *STREAMS["openai"][:3],
+    sse(
+        openai_event({}, "stop"),
+        {**openai_event({}), "choices": [], "usage": OPENAI_USAGE},
+        b"[DONE]",
+    ),
+)
+# Some servers send a running total with every chunk.
+RUNNING_USAGE = FakeBody(
+    sse(
+        {
+            **openai_event({"role": "assistant", "content": "From openai"}),
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 1},
+        },
+        {**openai_event({}, "stop"), "usage": OPENAI_USAGE},
+        b"[DONE]",
+    ),
+)
+usage_bodies = pytest.mark.parametrize(
+    "body", [SEPARATE_USAGE, RUNNING_USAGE], ids=["separate", "running"]
+)
+
+
+def last_log_entry(read_logs: LogReader) -> dict[str, Any]:
+    return read_logs()[-1]
+
+
+@usage_bodies
+@pytest.mark.parametrize("options", [{}, {"stream_options": {"include_usage": False}}])
+def test_usage_is_hidden_from_clients_that_did_not_ask(
+    start_gateway: GatewayFactory,
+    upstreams: Upstreams,
+    read_logs: LogReader,
+    body: FakeBody,
+    options: dict[str, Any],
+) -> None:
+    upstreams.outcomes["openai"] = [body]
+
+    response = ask(start_gateway(), **options)
+
+    sent = json.loads(upstreams.requests[0][1].content)
+    assert sent["stream_options"] == {"include_usage": True}
+    *chunks, end = events(response)
+    assert end == "[DONE]"
+    assert text(chunks) == "From openai"
+    assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+    assert all(chunk["choices"] for chunk in chunks)
+    assert "usage" not in response.text
+    entry = last_log_entry(read_logs)
+    assert {name: entry[name] for name in LOGGED_USAGE} == LOGGED_USAGE
+
+
+@usage_bodies
+def test_usage_is_sent_to_clients_that_asked(
+    start_gateway: GatewayFactory, upstreams: Upstreams, read_logs: LogReader, body: FakeBody
+) -> None:
+    upstreams.outcomes["openai"] = [body]
+
+    *chunks, end = events(ask(start_gateway(), stream_options={"include_usage": True}))
+
+    assert end == "[DONE]"
+    assert chunks[-1]["usage"] == OPENAI_USAGE
+    assert (chunks[-1]["choices"] == []) is (body is SEPARATE_USAGE)
+    entry = last_log_entry(read_logs)
+    assert {name: entry[name] for name in LOGGED_USAGE} == LOGGED_USAGE
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini", "ollama"])
+def test_unknown_usage_is_neither_sent_nor_logged(
+    start_gateway: GatewayFactory, read_logs: LogReader, provider: str
+) -> None:
+    response = ask(start_gateway(), provider, stream_options={"include_usage": True})
+
+    assert events(response)[-1] == "[DONE]"
+    assert "usage" not in response.text
+    assert not set(LOGGED_USAGE) & set(last_log_entry(read_logs))
+
+
+def test_usage_alone_is_not_a_reply(start_gateway: GatewayFactory, upstreams: Upstreams) -> None:
+    usage = {**openai_event({}), "choices": [], "usage": OPENAI_USAGE}
+    upstreams.outcomes["openai"] = [FakeBody(sse(usage, b"[DONE]"))]
+
+    assert_streamed_by(ask(start_gateway()), "gemini", fallback=True)
 
 
 def test_requests_without_stream_get_a_normal_response(

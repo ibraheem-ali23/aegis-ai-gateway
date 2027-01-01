@@ -18,6 +18,14 @@ def test_privacy_and_provider_defaults() -> None:
     assert settings.ollama_base_url is None
 
 
+def test_default_models() -> None:
+    settings = Settings()
+
+    assert settings.openai_default_model == "gpt-6-luna"
+    assert settings.gemini_default_model == "gemini-3.6-flash"
+    assert settings.ollama_default_model == "llama3.2"
+
+
 def test_env_example_matches_defaults() -> None:
     lines = ENV_EXAMPLE.read_text(encoding="utf-8").splitlines()
     names = {line.split("=")[0] for line in lines if line and not line.startswith("#")}
