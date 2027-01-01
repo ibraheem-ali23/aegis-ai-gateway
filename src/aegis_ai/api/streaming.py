@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Any
 
 from fastapi.responses import StreamingResponse
@@ -11,7 +11,8 @@ from aegis_ai.api.errors import (
     error_context,
     log_unexpected_error,
 )
-from aegis_ai.api.telemetry import usage_context
+from aegis_ai.api.telemetry import completion_context
+from aegis_ai.pricing import CostBreakdown
 from aegis_ai.providers import ProviderError
 from aegis_ai.resilience import CommittedStream
 from aegis_ai.schemas import Usage
@@ -27,7 +28,8 @@ STREAM_HEADERS = {
 class ChatStreamResponse(StreamingResponse):
     """Sends the chunks of a reply as server-sent events in the OpenAI format.
 
-    What is only known at the end of the stream, such as its outcome, is added to the log context.
+    What is only known at the end of the stream, such as its outcome and cost, is added to the log
+    context.
     The token counts are always logged, but only sent with include_usage.
     """
 
@@ -40,11 +42,13 @@ class ChatStreamResponse(StreamingResponse):
         log_context: dict[str, Any],
         *,
         include_usage: bool,
+        calculate_cost: Callable[[str, Usage | None], CostBreakdown | None],
     ) -> None:
         super().__init__(self._encode_events(), headers={**STREAM_HEADERS, **headers})
         self._stream = stream
         self._log_context = log_context
         self._include_usage = include_usage
+        self._calculate_cost = calculate_cost
         self._usage: Usage | None = None
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -56,7 +60,8 @@ class ChatStreamResponse(StreamingResponse):
             # Servers that support ASGI 2.4 report a lost connection as an error.
             pass
         finally:
-            self._log_context.update(usage_context(self._usage))
+            cost = self._calculate_cost(self._log_context["model"], self._usage)
+            self._log_context.update(completion_context(self._usage, cost))
             # A client that disconnects while an event is being sent, or before the first one,
             # leaves the stream open.
             await self._stream.aclose()

@@ -29,6 +29,7 @@ client <── telemetry <── output guardrails <── retry, fallback, circ
 | Circuit breaker | Stop calling a provider that keeps failing until it recovers | Available |
 | Privacy default | No prompt or response text in logs or error messages | Available |
 | Streaming | Server-sent events for `"stream": true`, with fallback until the first chunk | Available |
+| Cost tracking | Exact cost in USD of every completion, from a price list that can be overridden | Available |
 | Request tracing and logs | An `X-Request-ID` for every request, and structured logs that carry it | Available |
 | Cost-aware and shadow routing | Send each request to the cheapest suitable model, and compare models on mirrored traffic | Planned |
 | Semantic cache | Reuse responses for equivalent prompts, isolated per tenant | Planned |
@@ -102,7 +103,7 @@ to override the defaults.
 | `GEMINI_DEFAULT_MODEL` | `gemini-3.6-flash` | |
 | `OLLAMA_BASE_URL` | | Enables `ollama`, for example `http://localhost:11434` |
 | `OLLAMA_DEFAULT_MODEL` | `llama3.2` | Must be pulled on the Ollama host |
-| `PRICING_OVERRIDES_JSON` | | Prices that replace or extend the built-in ones |
+| `PRICING_OVERRIDES_JSON` | | Prices that replace or extend the built-in ones; see [Cost](#cost) |
 
 The gateway does not authenticate clients yet, so keep it on a private network once a provider key is
 configured.
@@ -121,6 +122,7 @@ The health check is at <http://127.0.0.1:8000/health> and the interactive API do
 | Endpoint | Description |
 | --- | --- |
 | `POST /v1/chat/completions` | OpenAI-compatible chat completion, optionally streamed |
+| `GET /v1/pricing` | Prices per model; `?provider=openai` shows only one provider |
 | `GET /v1/providers` | Registered providers and the default one |
 | `GET /v1/providers/health` | Circuit state of each provider; `?probe=true` also calls the providers |
 | `GET /health` | Service status and version |
@@ -171,6 +173,7 @@ These response headers describe how a request was served:
 | `X-Request-ID` | The ID of the request, on every response; see [Request IDs and logs](#request-ids-and-logs) |
 | `X-Aegis-Provider` | The provider that served the completion |
 | `X-Aegis-Fallback-Used` | `true` if a fallback provider replaced the default one, otherwise `false` |
+| `X-Aegis-Cost-USD` | What the completion cost, such as `0.000164`; not sent for streams or if it is unknown, see [Cost](#cost) |
 
 `model` accepts a provider's own model name, `auto` for the provider's default, or the tiers `fast`
 and `flagship`. A model of another vendor is translated to the closest equivalent, so the same request
@@ -217,6 +220,35 @@ for chunk in stream:
 - **If the reply breaks off,** the last event is an [error object](#errors), and `data: [DONE]` is not
   sent. OpenAI SDKs raise an error in this case.
 - **If the client disconnects,** the call to the provider is cancelled.
+
+### Cost
+
+The cost of a completion is calculated from the token counts that the provider reports and the prices of
+the model that answered. It is sent in the `X-Aegis-Cost-USD` header and logged as `cost_usd`. The cost of
+a stream is only known at its end, so it is only logged.
+
+- **Cached tokens** have a lower price of their own.
+- **Long prompts** cost more with some models: above 272,000 tokens for GPT-6, for example, the whole
+  request costs twice as much for input and 1.5 times as much for output.
+- **Local models** (`ollama`) and `mock` cost nothing.
+- **Unknown costs** are never reported as zero. If the model has no price or the provider does not report
+  the tokens, the header is missing and the log has `"cost_known": false`. This also applies to streams
+  that end early.
+- **Not included** are failed attempts and the surcharge of some providers for writing to their cache.
+
+`GET /v1/pricing` lists all prices in USD per one million tokens. They are the public list prices of
+2027-01-01. `PRICING_OVERRIDES_JSON` changes them or adds models:
+
+```
+PRICING_OVERRIDES_JSON={"gpt-6-luna": {"input_per_1m": 0.08, "output_per_1m": 0.40}, "my-model": {"input_per_1m": 1, "output_per_1m": 2}}
+```
+
+An override replaces the whole entry of its model. `input_per_1m` and `output_per_1m` are required; the
+other fields are `cached_input_per_1m` (the input price if it is not set), `long_context_threshold`,
+`long_context_input_multiplier`, `long_context_output_multiplier`, and `provider`. Without a `provider`,
+models that are not in the list belong to `gemini` if their name starts with `gemini-`, and to `openai`
+otherwise. The name `*` stands for all models of a provider that have no entry. Invalid prices stop the
+gateway from starting.
 
 ### Retries and fallback
 
@@ -339,7 +371,7 @@ and in error objects, and it is part of every log entry about the request.
 Logs go to stdout as one JSON object per line (`LOG_FORMAT=json`):
 
 ```json
-{"timestamp": "2026-12-31T10:15:30.123Z", "level": "INFO", "logger": "aegis_ai.api.middleware", "event": "http_request_completed", "request_id": "req_1f0c9a7be5d84c62a3b7e019", "method": "POST", "path": "/v1/chat/completions", "status_code": 200, "duration_ms": 1840.52, "model": "gemini-3.6-flash", "stream": true, "provider": "gemini", "fallback_used": true, "attempts": 4, "ttft_ms": 612.3, "stream_outcome": "completed", "prompt_tokens": 9, "completion_tokens": 120, "total_tokens": 129, "cached_tokens": 0}
+{"timestamp": "2026-12-31T10:15:30.123Z", "level": "INFO", "logger": "aegis_ai.api.middleware", "event": "http_request_completed", "request_id": "req_1f0c9a7be5d84c62a3b7e019", "method": "POST", "path": "/v1/chat/completions", "status_code": 200, "duration_ms": 1840.52, "model": "gemini-3.6-flash", "stream": true, "provider": "gemini", "fallback_used": true, "attempts": 4, "ttft_ms": 612.3, "stream_outcome": "completed", "prompt_tokens": 9, "completion_tokens": 120, "total_tokens": 129, "cached_tokens": 0, "cost_known": true, "cost_usd": 0.0009135}
 ```
 
 | Event | Level | Meaning and fields |
@@ -354,8 +386,9 @@ Logs go to stdout as one JSON object per line (`LOG_FORMAT=json`):
 - `provider` is the last one that was called, and `attempts` counts the calls to all providers.
 - `ttft_ms` is the time to the first part of a stream. `stream_outcome` is `completed`, `error`, or
   `client_disconnected`.
-- Token counts are also logged for streams whose client has not asked for them. They are missing if the
-  provider does not report them, or if the stream ends early.
+- Token counts and `cost_usd` are also logged for streams whose client has not asked for the usage. They
+  are missing if the provider does not report the tokens, or if the stream ends early. `cost_known` tells
+  whether there is a [cost](#cost).
 - Failed requests have the `error_code` and `error_message` that the client received.
 
 Prompts, replies, query strings, and the text of provider errors are not logged. Exceptions appear

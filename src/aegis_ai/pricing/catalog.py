@@ -145,8 +145,7 @@ def parse_pricing_overrides(text: str) -> list[ModelPricing]:
     adapter also serves custom models.
     """
     try:
-        # Decimals are read as they are written, without a detour through floating point.
-        document = json.loads(text, parse_float=Decimal)
+        document = json.loads(text)
     except ValueError as error:
         raise ValueError(f"must be valid JSON: {error}") from None
     if not isinstance(document, dict):

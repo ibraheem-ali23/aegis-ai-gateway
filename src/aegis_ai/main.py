@@ -9,6 +9,7 @@ from starlette.types import ASGIApp
 from aegis_ai import __version__
 from aegis_ai.api.errors import register_error_handlers
 from aegis_ai.api.middleware import RequestContextMiddleware
+from aegis_ai.api.pricing import router as pricing_router
 from aegis_ai.api.routes import router
 from aegis_ai.core.config import Settings, get_settings
 from aegis_ai.core.logging import configure_logging
@@ -69,6 +70,7 @@ def create_app() -> GatewayApp:
     app.state.pricing_catalog = PricingCatalog.from_json(settings.pricing_overrides_json)
     register_error_handlers(app)
     app.include_router(router)
+    app.include_router(pricing_router)
     app.add_api_route("/health", health, methods=["GET"])
     return app
 

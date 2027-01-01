@@ -2,6 +2,7 @@ import logging
 import math
 from collections.abc import Mapping
 from http import HTTPStatus
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -35,6 +36,12 @@ class ErrorResponse(BaseModel):
     """Body of every failed request, in the format that OpenAI clients expect."""
 
     error: ErrorDetail
+
+
+# Describes the error format in the API documentation of every route.
+ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
+    "default": {"model": ErrorResponse, "description": "The request failed"}
+}
 
 
 # Status, type, and code of each error. A subclass has to come before its base class.

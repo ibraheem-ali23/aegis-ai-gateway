@@ -17,6 +17,7 @@ from conftest import (
     Outcome,
     Upstreams,
     error_of,
+    ndjson,
     openai_event,
     sse,
 )
@@ -133,6 +134,8 @@ LOGGED_USAGE = {
     "completion_tokens": 200,
     "total_tokens": 1200,
     "cached_tokens": 400,
+    "cost_known": True,
+    "cost_usd": 0.000164,
 }
 SEPARATE_USAGE = FakeBody(
     *STREAMS["openai"][:3],
@@ -210,7 +213,77 @@ def test_unknown_usage_is_neither_sent_nor_logged(
 
     assert events(response)[-1] == "[DONE]"
     assert "usage" not in response.text
-    assert not set(LOGGED_USAGE) & set(last_log_entry(read_logs))
+    entry = last_log_entry(read_logs)
+    # Ollama is free, but that is only claimed for token counts that are known.
+    assert entry["cost_known"] is False
+    assert not (set(LOGGED_USAGE) - {"cost_known"}) & set(entry)
+
+
+@pytest.mark.parametrize(
+    ("provider", "last_event", "cost"),
+    [
+        (
+            "gemini",
+            sse(
+                {
+                    "candidates": [{"finishReason": "STOP"}],
+                    "modelVersion": "gemini-3.6-flash",
+                    "usageMetadata": {
+                        "promptTokenCount": 100,
+                        "cachedContentTokenCount": 40,
+                        "candidatesTokenCount": 20,
+                    },
+                }
+            ),
+            0.000246,
+        ),
+        (
+            "ollama",
+            ndjson(
+                {
+                    "message": {"content": ""},
+                    "done": True,
+                    "prompt_eval_count": 100,
+                    "eval_count": 20,
+                }
+            ),
+            0.0,
+        ),
+    ],
+)
+def test_stream_is_charged_at_the_price_of_its_provider(
+    start_gateway: GatewayFactory,
+    upstreams: Upstreams,
+    read_logs: LogReader,
+    provider: str,
+    last_event: bytes,
+    cost: float,
+) -> None:
+    upstreams.outcomes["openai"] = [httpx.Response(400)]
+    upstreams.outcomes[provider] = [FakeBody(*STREAMS[provider][:2], last_event)]
+
+    response = ask(start_gateway(), provider)
+
+    assert text(events(response)) == f"From {provider}"
+    assert "usage" not in response.text
+    entry = last_log_entry(read_logs)
+    assert (entry["cost_known"], entry["cost_usd"]) == (True, cost)
+    assert (entry["prompt_tokens"], entry["total_tokens"]) == (100, 120)
+
+
+def test_cost_is_logged_if_a_stream_breaks_after_the_usage(
+    start_gateway: GatewayFactory, upstreams: Upstreams, read_logs: LogReader
+) -> None:
+    usage = {**openai_event({}), "choices": [], "usage": OPENAI_USAGE}
+    upstreams.outcomes["openai"] = [
+        FakeBody(*STREAMS["openai"][:3], sse(usage), httpx.ReadError("broken"))
+    ]
+
+    ask(start_gateway())
+
+    entry = last_log_entry(read_logs)
+    assert entry["stream_outcome"] == "error"
+    assert {name: entry[name] for name in LOGGED_USAGE} == LOGGED_USAGE
 
 
 def test_usage_alone_is_not_a_reply(start_gateway: GatewayFactory, upstreams: Upstreams) -> None:

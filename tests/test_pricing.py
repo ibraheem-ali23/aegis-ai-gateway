@@ -282,7 +282,7 @@ def test_override_replaces_the_whole_entry() -> None:
     )
 
     pricing = catalog.lookup("openai", "gpt-6-luna-2026-10-01")
-    # A detour through floating point would make the price 0.08000000000000000166...
+    # This is the exact price and not the closest binary fraction.
     assert str(pricing.input_per_1m) == "0.08"
     assert pricing.output_per_1m == Decimal("0.4")
     assert pricing.cached_rate == Decimal("0.08")

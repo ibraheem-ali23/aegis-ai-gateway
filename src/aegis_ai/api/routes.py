@@ -1,15 +1,18 @@
+from functools import partial
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from aegis_ai.api.errors import ErrorResponse
+from aegis_ai.api.errors import ERROR_RESPONSES
 from aegis_ai.api.middleware import elapsed_ms
+from aegis_ai.api.pricing import PricingDep
 from aegis_ai.api.provider_health import ProvidersHealthResponse, report_provider_health
 from aegis_ai.api.streaming import ChatStreamResponse
-from aegis_ai.api.telemetry import usage_context
+from aegis_ai.api.telemetry import completion_context
 from aegis_ai.core.config import Settings, get_settings
+from aegis_ai.pricing import calculate_cost, format_usd
 from aegis_ai.providers import ProviderRegistry
 from aegis_ai.resilience import (
     CircuitBreakerRegistry,
@@ -22,11 +25,9 @@ from aegis_ai.schemas import ChatCompletionRequest, ChatCompletionResponse
 
 PROVIDER_HEADER = "X-Aegis-Provider"
 FALLBACK_HEADER = "X-Aegis-Fallback-Used"
+COST_HEADER = "X-Aegis-Cost-USD"
 
-router = APIRouter(
-    prefix="/v1",
-    responses={"default": {"model": ErrorResponse, "description": "The request failed"}},
-)
+router = APIRouter(prefix="/v1", responses=ERROR_RESPONSES)
 
 
 class ProvidersResponse(BaseModel):
@@ -83,12 +84,16 @@ async def create_chat_completion(
     response: Response,
     settings: SettingsDep,
     executor: ExecutorDep,
+    catalog: PricingDep,
     provider_name: Annotated[str | None, Header(alias=PROVIDER_HEADER)] = None,
 ) -> ChatCompletionResponse | StreamingResponse:
     """Serve an OpenAI-compatible chat completion, as a stream if the request asks for one.
 
     The X-Aegis-Provider request header pins the request to a registered provider. Without it, the
     default provider serves the request and the fallback providers take over if it fails.
+
+    The X-Aegis-Cost-USD response header has the cost, if it is known. The cost of a stream is only
+    known at its end, so it is logged instead.
     """
     resolved = request.model_copy(update={"model": request.model or settings.default_model})
     log_context = http_request.state.log_context
@@ -102,11 +107,16 @@ async def create_chat_completion(
             _routing_headers(streamed),
             log_context,
             include_usage=resolved.wants_stream_usage,
+            calculate_cost=partial(calculate_cost, catalog, streamed.provider_name),
         )
 
     result = await executor.execute(resolved, provider_name, log_context)
-    log_context.update(usage_context(result.response.usage), model=result.response.model)
+    model, usage = result.response.model, result.response.usage
+    cost = calculate_cost(catalog, result.provider_name, model, usage)
+    log_context.update(completion_context(usage, cost), model=model)
     response.headers.update(_routing_headers(result))
+    if cost is not None:
+        response.headers[COST_HEADER] = format_usd(cost.total_cost_usd)
     return result.response
 
 

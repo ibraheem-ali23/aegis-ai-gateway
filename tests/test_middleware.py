@@ -145,6 +145,8 @@ def test_every_completion_has_an_id_and_one_log_entry(
     assert completed is logs[-1]
     assert (completed["status_code"], completed.get("error_code")) == (status, code)
     assert completed["stream"] is stream
+    # Nothing was served, so there is no cost that could be known.
+    assert ("cost_known" in completed) is (code is None)
     if code:
         assert completed["error_message"] == response.json()["error"]["message"]
         assert "stream_outcome" not in completed
@@ -211,6 +213,8 @@ def test_log_entry_of_a_completion(
         "fallback_used": False,
         "attempts": 1,
         "cached_tokens": 0,
+        "cost_known": True,
+        "cost_usd": 0.0000024,
         **USAGE,
     }
 
@@ -243,6 +247,8 @@ def test_log_entry_of_a_complete_stream(
         "attempts": 1,
         "stream_outcome": "completed",
         "cached_tokens": 0,
+        "cost_known": True,
+        "cost_usd": 0.0000024,
         **USAGE,
     }
 
@@ -298,6 +304,9 @@ def test_log_entry_of_a_disconnected_client(
     assert (entry["event"], entry["stream_outcome"]) == (COMPLETED, "client_disconnected")
     assert (entry["status_code"], entry["provider"]) == (200, "openai")
     assert "error_code" not in entry
+    # The provider reports the tokens at the end, which was not reached.
+    assert entry["cost_known"] is False
+    assert "cost_usd" not in entry
 
 
 def test_stream_is_logged_at_its_end(
@@ -510,7 +519,7 @@ def test_text_format(start_gateway: GatewayFactory, capsys: pytest.CaptureFixtur
     lines = [line for line in capsys.readouterr().out.splitlines() if COMPLETED in line]
     assert len(lines) == 1
     assert " request_id=trace-1 method=POST path=/v1/chat/completions status_code=200 " in lines[0]
-    assert " provider=openai fallback_used=false attempts=1" in lines[0]
+    assert lines[0].endswith(" provider=openai fallback_used=false attempts=1 cost_known=false")
 
 
 async def call(app: Any, request_id: str = "trace-1", **scope: Any) -> list[dict[str, Any]]:
