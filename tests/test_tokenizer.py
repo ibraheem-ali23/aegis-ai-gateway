@@ -162,6 +162,7 @@ def test_request_without_user_messages_or_tools() -> None:
         # From three letters on, 15 percent are enough.
         ("a" * 17 + "م" * 3, "mixed"),
         ("a" * 18 + "م" * 3, "en"),
+        ("a" * 10 + "م" * 2, "en"),
         ("م" * 17 + "a" * 3, "mixed"),
         ("م" * 18 + "a" * 3, "ar"),
         # Letters of other languages count for the total.

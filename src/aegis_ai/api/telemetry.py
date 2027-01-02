@@ -1,7 +1,19 @@
 from typing import Any
 
 from aegis_ai.pricing import CostBreakdown
+from aegis_ai.routing import ComplexityResult
 from aegis_ai.schemas import Usage
+
+
+def complexity_context(result: ComplexityResult) -> dict[str, Any]:
+    """Return what to log about the complexity of a request. None of it is text from the prompt."""
+    return {
+        "complexity": result.level.value,
+        "complexity_score": result.score,
+        "complexity_language": result.language,
+        "complexity_signals": list(result.signals),
+        "estimated_input_tokens": result.estimated_input_tokens,
+    }
 
 
 def completion_context(usage: Usage | None, cost: CostBreakdown | None) -> dict[str, Any]:

@@ -587,6 +587,7 @@ def test_architectural_intent_in_arabic(text: str) -> None:
         ("عايز مقارنة بين عربيتين", "comparative_intent_ar"),
         ("اكتب المميزات والعيوب", "comparative_intent_ar"),
         ("الفرق بين TCP و UDP", "comparative_intent_ar"),
+        ("الفرق بين Kafka وRabbitMQ", "comparative_intent_ar"),
         ("عايز اعرف الفرق بين القط والكلب", "comparative_intent_ar"),
     ],
 )
@@ -868,14 +869,28 @@ def test_typical_prompts_are_classified_quickly() -> None:
     assert milliseconds(request, runs=100) < 2
 
 
+def fastest_run(pattern: str) -> float:
+    """Return the milliseconds for 100,000 characters in the fastest of several runs.
+
+    Anything else that the machine does can only make a run slower.
+    """
+    content = (pattern * (100_000 // len(pattern) + 1))[:100_000]
+    request = ChatCompletionRequest.model_validate({"messages": [user(content)]})
+    return min(milliseconds(request, runs=1) for _ in range(5))
+
+
+def test_long_bilingual_prompts_are_classified_quickly() -> None:
+    assert fastest_run("صمم نظام design a system compare vs ") < 50
+
+
 @pytest.mark.parametrize(
     "pattern",
     [
-        "صمم نظام design a system compare vs ",
         "اكتب ",
         "write a ",
         "SELECT ",
         "Error: ",
+        "\n",
         "\n \t",
         "\nat a.b:1x",
         "a",
@@ -886,11 +901,8 @@ def test_typical_prompts_are_classified_quickly() -> None:
     ],
 )
 def test_no_text_makes_the_classifier_slow(pattern: str) -> None:
-    content = (pattern * (100_000 // len(pattern) + 1))[:100_000]
-    request = ChatCompletionRequest.model_validate({"messages": [user(content)]})
-
-    # The fastest of several runs, because a busy machine can slow down any single one.
-    assert min(milliseconds(request, runs=1) for _ in range(5)) < 50
+    # These take up to 30 ms. A search that starts over at every character would take seconds.
+    assert fastest_run(pattern) < 250
 
 
 # Settings

@@ -31,6 +31,7 @@ client <── telemetry <── output guardrails <── retry, fallback, circ
 | Streaming | Server-sent events for `"stream": true`, with fallback until the first chunk | Available |
 | Cost tracking | Exact cost in USD of every completion, from a price list that can be overridden | Available |
 | Request tracing and logs | An `X-Request-ID` for every request, and structured logs that carry it | Available |
+| Complexity classifier | Rate each request as simple, medium, or complex in English and Arabic; observed only, routing does not use it yet | Available |
 | Cost-aware and shadow routing | Send each request to the cheapest suitable model, and compare models on mirrored traffic | Planned |
 | Semantic cache | Reuse responses for equivalent prompts, isolated per tenant | Planned |
 | Reversible PII vault and sovereign routing | Replace PII with placeholders and restore it in the reply, or keep sensitive requests on local models | Planned |
@@ -103,7 +104,8 @@ to override the defaults.
 | `GEMINI_DEFAULT_MODEL` | `gemini-3.6-flash` | |
 | `OLLAMA_BASE_URL` | | Enables `ollama`, for example `http://localhost:11434` |
 | `OLLAMA_DEFAULT_MODEL` | `llama3.2` | Must be pulled on the Ollama host |
-| `COMPLEXITY_SIMPLE_MAX_SCORE` | `0.30` | Highest [complexity](#complexity) score of a `simple` request; above 0 |
+| `COMPLEXITY_CLASSIFIER_ENABLED` | `true` | Report the [complexity](#complexity) of every request in a header and in the logs |
+| `COMPLEXITY_SIMPLE_MAX_SCORE` | `0.30` | Highest complexity score of a `simple` request; above 0 |
 | `COMPLEXITY_MEDIUM_MAX_SCORE` | `0.65` | Highest score of a `medium` request; above the one for `simple` and below 1 |
 | `PRICING_OVERRIDES_JSON` | | Prices that replace or extend the built-in ones; see [Cost](#cost) |
 
@@ -176,6 +178,7 @@ These response headers describe how a request was served:
 | `X-Aegis-Provider` | The provider that served the completion |
 | `X-Aegis-Fallback-Used` | `true` if a fallback provider replaced the default one, otherwise `false` |
 | `X-Aegis-Cost-USD` | What the completion cost, such as `0.000164`; not sent for streams or if it is unknown, see [Cost](#cost) |
+| `X-Aegis-Complexity` | How demanding the request is: `simple`, `medium`, or `complex`; see [Complexity](#complexity) |
 
 `model` accepts a provider's own model name, `auto` for the provider's default, or the tiers `fast`
 and `flagship`. A model of another vendor is translated to the closest equivalent, so the same request
@@ -256,7 +259,11 @@ gateway from starting.
 
 A classifier with fixed rules rates how demanding a request is, from 0 to 1, and sorts it into `simple`,
 `medium`, or `complex`. It understands English and Arabic, including Egyptian dialect, and runs inside the
-gateway without calling a model. These signals count:
+gateway without calling a model.
+
+The result is only an observation: **it does not change which provider or model serves the request.** It is
+sent in the `X-Aegis-Complexity` header of completions and streams, and logged with the signals that led to
+it, also for requests that fail. `COMPLEXITY_CLASSIFIER_ENABLED=false` turns it off. These signals count:
 
 - **Size:** the estimated input tokens, the length of the system prompt, and the number of messages
 - **Request fields:** tools, tool calls, JSON output, `reasoning_effort`, and a high limit for the reply
@@ -402,7 +409,7 @@ and in error objects, and it is part of every log entry about the request.
 Logs go to stdout as one JSON object per line (`LOG_FORMAT=json`):
 
 ```json
-{"timestamp": "2026-12-31T10:15:30.123Z", "level": "INFO", "logger": "aegis_ai.api.middleware", "event": "http_request_completed", "request_id": "req_1f0c9a7be5d84c62a3b7e019", "method": "POST", "path": "/v1/chat/completions", "status_code": 200, "duration_ms": 1840.52, "model": "gemini-3.6-flash", "stream": true, "provider": "gemini", "fallback_used": true, "attempts": 4, "ttft_ms": 612.3, "stream_outcome": "completed", "prompt_tokens": 9, "completion_tokens": 120, "total_tokens": 129, "cached_tokens": 0, "cost_known": true, "cost_usd": 0.0009135}
+{"timestamp": "2026-12-31T10:15:30.123Z", "level": "INFO", "logger": "aegis_ai.api.middleware", "event": "http_request_completed", "request_id": "req_1f0c9a7be5d84c62a3b7e019", "method": "POST", "path": "/v1/chat/completions", "status_code": 200, "duration_ms": 1840.52, "model": "gemini-3.6-flash", "stream": true, "complexity": "medium", "complexity_score": 0.35, "complexity_language": "en", "complexity_signals": ["moderate_intent_en"], "estimated_input_tokens": 21, "provider": "gemini", "fallback_used": true, "attempts": 4, "ttft_ms": 612.3, "stream_outcome": "completed", "prompt_tokens": 9, "completion_tokens": 120, "total_tokens": 129, "cached_tokens": 0, "cost_known": true, "cost_usd": 0.0009135}
 ```
 
 | Event | Level | Meaning and fields |
@@ -421,6 +428,9 @@ Logs go to stdout as one JSON object per line (`LOG_FORMAT=json`):
 - Token counts and `cost_usd` are also logged for streams whose client has not asked for the usage. They
   are missing if the provider does not report the tokens, or if the stream ends early. `cost_known` tells
   whether there is a [cost](#cost).
+- `complexity` and the other fields of the [classifier](#complexity) describe the request.
+  `complexity_signals` are fixed names of rules, never words from the prompt. `estimated_input_tokens` is
+  known before the provider is called; `prompt_tokens` is what the provider has counted.
 - Failed requests have the `error_code` and `error_message` that the client received.
 
 Prompts, replies, query strings, and the text of provider errors are not logged. Exceptions appear

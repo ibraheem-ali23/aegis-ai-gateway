@@ -63,6 +63,8 @@ class Settings(BaseSettings):
     ollama_base_url: str | None = None
     ollama_default_model: str = "llama3.2"
 
+    # Only reports how demanding a request is. It has no influence on which model serves it.
+    complexity_classifier_enabled: bool = True
     # Highest complexity scores of simple and of medium requests, on a scale from 0 to 1.
     complexity_simple_max_score: float = Field(default=0.30, gt=0, lt=1)
     complexity_medium_max_score: float = Field(default=0.65, gt=0, lt=1)

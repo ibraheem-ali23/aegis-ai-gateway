@@ -80,7 +80,8 @@ def _arabic(*, phrases: tuple[str, ...], requests: tuple[str, ...] = ()) -> re.P
     """Match phrases, and requests that start with a verb, in normalized Arabic text.
 
     Conjunctions, prepositions, the article, and "for me" are written as a part of the word. In
-    requests, a few words may stand between the verb and its object.
+    requests, a few words may stand between the verb and its object. Each verb should only have one
+    entry, because every entry searches these words again.
     """
 
     def nouns(text: str) -> str:
@@ -128,7 +129,7 @@ _ARCHITECTURAL_AR = _arabic(
         "توزيع احمال",
         "اثبت ان",
     ),
-    requests=("ت?صمم نظام", "ت?صمم بنيه", "[ات]ثبت رياضيا", "ت?برهن"),
+    requests=("ت?صمم (?:نظام|بنيه)", "[ات]ثبت رياضيا", "ت?برهن"),
 )
 _COMPARATIVE_EN = _english(
     r"trade[- ]?offs?",
@@ -195,13 +196,8 @@ _MODERATE_AR = _arabic(
     requests=(
         "ت?لخص",
         "[ات]عي?د صياغه",
-        "[ات]كتب ايميل",
-        "[ات]كتب تقرير",
-        "[ات]كتب مقال",
-        "[ات]كتب مقاله",
-        "[ات]شرح بالتفصيل",
-        "[ات]شرح خطوه بخطوه",
-        "[ات]شرح ازاي",
+        "[ات]كتب (?:ايميل|تقرير|مقاله?)",
+        "[ات]شرح (?:بالتفصيل|خطوه بخطوه|ازاي)",
         "صيغ",
         "[ات]ستخرج",
         "[ات]عمل جدول",

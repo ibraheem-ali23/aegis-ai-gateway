@@ -33,6 +33,14 @@ PROMPT = "private prompt text"
 GENERATED_ID = re.compile(r"req_[0-9a-f]{24}")
 COMPLETED = "http_request_completed"
 USAGE = {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12}
+# What the classifier reports about the prompt above.
+COMPLEXITY = {
+    "complexity": "simple",
+    "complexity_score": 0.0,
+    "complexity_language": "en",
+    "complexity_signals": [],
+    "estimated_input_tokens": 12,
+}
 
 
 def ask(
@@ -215,6 +223,7 @@ def test_log_entry_of_a_completion(
         "cached_tokens": 0,
         "cost_known": True,
         "cost_usd": 0.0000024,
+        **COMPLEXITY,
         **USAGE,
     }
 
@@ -249,6 +258,7 @@ def test_log_entry_of_a_complete_stream(
         "cached_tokens": 0,
         "cost_known": True,
         "cost_usd": 0.0000024,
+        **COMPLEXITY,
         **USAGE,
     }
 
