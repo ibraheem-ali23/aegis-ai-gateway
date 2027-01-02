@@ -151,10 +151,10 @@ def make_request(**overrides: Any) -> ChatCompletionRequest:
     )
 
 
-def test_only_ollama_is_local() -> None:
-    assert OllamaProvider.is_local is True
-    assert OpenAIProvider.is_local is False
-    assert GeminiProvider.is_local is False
+def test_providers_are_not_local_by_themselves() -> None:
+    # Ollama decides this for each instance, depending on its base URL.
+    for provider in (OllamaProvider, OpenAIProvider, GeminiProvider):
+        assert provider.is_local is False
 
 
 @pytest.mark.parametrize(

@@ -1,5 +1,7 @@
+import logging
 from typing import Any
 
+from aegis_ai.core.network import is_local_base_url, split_http_url
 from aegis_ai.providers.http import (
     HTTPLLMProvider,
     encode_arguments,
@@ -17,6 +19,8 @@ from aegis_ai.schemas import (
     ToolFunctionCall,
     Usage,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class OllamaStreamTranslator(StreamTranslator):
@@ -36,12 +40,18 @@ class OllamaStreamTranslator(StreamTranslator):
 
 
 class OllamaProvider(HTTPLLMProvider):
-    """Models served by an Ollama instance."""
+    """Models served by an Ollama instance, which is only local if its base URL is."""
 
     name = "ollama"
-    is_local = True
     health_path = "/api/tags"
     stream_translator = OllamaStreamTranslator
+
+    def __init__(self, *, base_url: str, **options: Any) -> None:
+        super().__init__(base_url=base_url, **options)
+        self.is_local = is_local_base_url(base_url)
+        if not self.is_local:
+            scheme, host = split_http_url(base_url) or (None, None)
+            logger.warning("ollama_non_local_host", extra={"scheme": scheme, "host": host})
 
     def _build_request(
         self, request: ChatCompletionRequest, model: str

@@ -89,7 +89,7 @@ to override the defaults.
 | `RETRY_JITTER` | `true` | Randomize each wait between zero and its computed value |
 | `REQUEST_TOTAL_DEADLINE_SECONDS` | `45.0` | Time limit for a request, including all retries and fallbacks; for a stream, until its first chunk |
 | `FALLBACK_PROVIDERS` | `openai,gemini,ollama` | Providers tried in order when the default one fails; `none` disables fallback |
-| `ALLOW_CLOUD_FALLBACK_FROM_LOCAL` | `false` | Let cloud providers take over when the default provider is local |
+| `ALLOW_CLOUD_FALLBACK_FROM_LOCAL` | `false` | Let cloud providers take over when the default provider is local; see [Retries and fallback](#retries-and-fallback) |
 | `CIRCUIT_BREAKER_FAILURE_THRESHOLD` | `5` | Failed requests in a row after which a provider is paused |
 | `CIRCUIT_BREAKER_RECOVERY_TIMEOUT_SECONDS` | `30.0` | Length of that pause |
 | `CIRCUIT_BREAKER_MAX_COOLDOWN_SECONDS` | `300.0` | Upper limit when the provider asks for a longer pause with `Retry-After`; not lower than the recovery timeout |
@@ -269,8 +269,19 @@ gateway from starting.
 
 Fallback sends the prompt to every provider in the chain that it reaches. If the default provider is
 local (`ollama`), cloud providers are left out of the chain, so an outage does not send prompts to a
-vendor. Set `ALLOW_CLOUD_FALLBACK_FROM_LOCAL=true` to include them. `ollama` counts as local wherever
-`OLLAMA_BASE_URL` points to. Requests pinned with `X-Aegis-Provider` are not affected.
+vendor. Set `ALLOW_CLOUD_FALLBACK_FROM_LOCAL=true` to include them. Requests pinned with
+`X-Aegis-Provider` are not affected.
+
+`ollama` only counts as local if the host in `OLLAMA_BASE_URL` is one of these:
+
+- A loopback, private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`), or link-local address
+- `localhost`, or a name that ends in `.localhost`, `.local`, or `.internal`
+- A name without dots, such as the Docker or Kubernetes service `ollama`
+
+Any other host is treated like a cloud provider: **its prompts can fall back to other vendors**, and the
+gateway logs `ollama_non_local_host` when it starts. Names are not looked up, so this includes a server of
+your own with a public name such as `ollama.example.com`. Use its private address or an internal name, or
+set `FALLBACK_PROVIDERS=none`.
 
 ### Circuit breaker
 
@@ -381,6 +392,7 @@ Logs go to stdout as one JSON object per line (`LOG_FORMAT=json`):
 | `provider_fallback` | `WARNING` | The request moves on `from_provider` `to_provider`; the `reason` can also be `circuit_open` |
 | `circuit_state_change` | `WARNING` when opening, else `INFO` | A circuit goes `from_state` `to_state`, with its `failure_count` and `cooldown_seconds` |
 | `http_pool_exhausted` | `WARNING` | No connection was free for a call to `provider` |
+| `ollama_non_local_host` | `WARNING` | `OLLAMA_BASE_URL` does not point to a local `host`, so `ollama` is [treated like a cloud provider](#retries-and-fallback). Logged on startup |
 | `unhandled_exception` | `ERROR` | A bug in the gateway, with the type and origin of the `exception` |
 
 - `provider` is the last one that was called, and `attempts` counts the calls to all providers.

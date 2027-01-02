@@ -311,7 +311,7 @@ def start_gateway(
                 "openai_base_url": "https://openai.test/v1",
                 "gemini_api_key": "gemini-test-key",
                 "gemini_base_url": "https://gemini.test",
-                "ollama_base_url": "http://ollama.test",
+                "ollama_base_url": "http://ollama:11434",
                 "retry_jitter": False,
                 **overrides,
             }
