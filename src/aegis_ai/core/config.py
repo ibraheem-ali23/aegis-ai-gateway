@@ -63,6 +63,10 @@ class Settings(BaseSettings):
     ollama_base_url: str | None = None
     ollama_default_model: str = "llama3.2"
 
+    # Highest complexity scores of simple and of medium requests, on a scale from 0 to 1.
+    complexity_simple_max_score: float = Field(default=0.30, gt=0, lt=1)
+    complexity_medium_max_score: float = Field(default=0.65, gt=0, lt=1)
+
     # JSON object of model names and their prices, which replace or extend the built-in ones.
     pricing_overrides_json: str | None = None
 
@@ -90,6 +94,14 @@ class Settings(BaseSettings):
         recovery_timeout = info.data.get("circuit_breaker_recovery_timeout_seconds")
         if recovery_timeout is not None and value < recovery_timeout:
             raise ValueError("must not be lower than CIRCUIT_BREAKER_RECOVERY_TIMEOUT_SECONDS")
+        return value
+
+    @field_validator("complexity_medium_max_score")
+    @classmethod
+    def _exceed_simple_score(cls, value: float, info: ValidationInfo) -> float:
+        simple_max_score = info.data.get("complexity_simple_max_score")
+        if simple_max_score is not None and value <= simple_max_score:
+            raise ValueError("must be higher than COMPLEXITY_SIMPLE_MAX_SCORE")
         return value
 
     @field_validator("pricing_overrides_json")

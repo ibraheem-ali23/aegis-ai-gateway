@@ -103,6 +103,8 @@ to override the defaults.
 | `GEMINI_DEFAULT_MODEL` | `gemini-3.6-flash` | |
 | `OLLAMA_BASE_URL` | | Enables `ollama`, for example `http://localhost:11434` |
 | `OLLAMA_DEFAULT_MODEL` | `llama3.2` | Must be pulled on the Ollama host |
+| `COMPLEXITY_SIMPLE_MAX_SCORE` | `0.30` | Highest [complexity](#complexity) score of a `simple` request; above 0 |
+| `COMPLEXITY_MEDIUM_MAX_SCORE` | `0.65` | Highest score of a `medium` request; above the one for `simple` and below 1 |
 | `PRICING_OVERRIDES_JSON` | | Prices that replace or extend the built-in ones; see [Cost](#cost) |
 
 The gateway does not authenticate clients yet, so keep it on a private network once a provider key is
@@ -249,6 +251,24 @@ other fields are `cached_input_per_1m` (the input price if it is not set), `long
 models that are not in the list belong to `gemini` if their name starts with `gemini-`, and to `openai`
 otherwise. The name `*` stands for all models of a provider that have no entry. Invalid prices stop the
 gateway from starting.
+
+### Complexity
+
+A classifier with fixed rules rates how demanding a request is, from 0 to 1, and sorts it into `simple`,
+`medium`, or `complex`. It understands English and Arabic, including Egyptian dialect, and runs inside the
+gateway without calling a model. These signals count:
+
+- **Size:** the estimated input tokens, the length of the system prompt, and the number of messages
+- **Request fields:** tools, tool calls, JSON output, `reasoning_effort`, and a high limit for the reply
+- **Structure of the user's text:** code, stack traces, formulas, and lists of tasks or questions
+- **Intent of the latest user message:** for example, designing a system, comparing options, debugging, or
+  summarizing. Greetings, short facts, and translations lower the score
+
+The words of a system prompt never count, only its length, because applications send the same one with every
+request. In texts over 12,000 characters, only the first 8,000 and the last 4,000 are searched.
+
+Input tokens are estimated from the characters: about 4 per token for English, 1.8 for Arabic and other
+scripts, and 2 for punctuation, as in code.
 
 ### Retries and fallback
 

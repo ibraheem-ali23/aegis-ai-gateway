@@ -16,6 +16,7 @@ from aegis_ai.core.logging import configure_logging
 from aegis_ai.pricing import PricingCatalog
 from aegis_ai.providers import build_provider_registry, create_http_client
 from aegis_ai.resilience import build_circuit_breakers
+from aegis_ai.routing import PromptComplexityClassifier
 
 
 class HealthResponse(BaseModel):
@@ -68,6 +69,10 @@ def create_app() -> GatewayApp:
     app = GatewayApp(title=settings.app_name, version=__version__, lifespan=lifespan)
     app.state.circuit_breakers = build_circuit_breakers(settings)
     app.state.pricing_catalog = PricingCatalog.from_json(settings.pricing_overrides_json)
+    app.state.complexity_classifier = PromptComplexityClassifier(
+        simple_max_score=settings.complexity_simple_max_score,
+        medium_max_score=settings.complexity_medium_max_score,
+    )
     register_error_handlers(app)
     app.include_router(router)
     app.include_router(pricing_router)
